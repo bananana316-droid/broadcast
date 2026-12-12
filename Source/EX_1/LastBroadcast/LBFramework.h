@@ -10,11 +10,15 @@
 #include "LBFramework.generated.h"
 
 class UStaticMeshComponent;
+class USkeletalMeshComponent;
 class UTextRenderComponent;
 class USpotLightComponent;
 class UAudioComponent;
 class USoundBase;
 class UFont;
+class UMaterialInterface;
+class UMaterialInstanceDynamic;
+class UTexture2D;
 class ALBDirector;
 class ALBEnemy;
 
@@ -59,6 +63,24 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Audio") TObjectPtr<USoundBase> Alarm;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Audio") TObjectPtr<USoundBase> Warning;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Audio") TObjectPtr<USoundBase> Hum;
+};
+
+UCLASS(BlueprintType)
+class EX_1_API ULBAudioPalette : public UDataAsset
+{
+    GENERATED_BODY()
+public:
+    UPROPERTY(EditAnywhere, Category="Player") TObjectPtr<USoundBase> PlayerStep;
+    UPROPERTY(EditAnywhere, Category="Player") TObjectPtr<USoundBase> FlashlightSwitch;
+    UPROPERTY(EditAnywhere, Category="School") TObjectPtr<USoundBase> WoodenDoor;
+    UPROPERTY(EditAnywhere, Category="School") TObjectPtr<USoundBase> PuzzleClick;
+    UPROPERTY(EditAnywhere, Category="School") TObjectPtr<USoundBase> RadioLure;
+    UPROPERTY(EditAnywhere, Category="Enemy") TArray<TObjectPtr<USoundBase>> EnemySteps;
+    UPROPERTY(EditAnywhere, Category="Enemy") TObjectPtr<USoundBase> EnemyDetected;
+    UPROPERTY(EditAnywhere, Category="Enemy") TObjectPtr<USoundBase> ChaseLoop;
+    UPROPERTY(EditAnywhere, Category="Ambience") TObjectPtr<USoundBase> OpeningAtmosphere;
+    UPROPERTY(EditAnywhere, Category="Ambience") TObjectPtr<USoundBase> OutdoorWind;
+    UPROPERTY(EditAnywhere, Category="Ambience") TObjectPtr<USoundBase> GameClear;
 };
 
 UCLASS()
@@ -125,10 +147,13 @@ public:
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly) bool bLocked = false;
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly) bool bOpen = true;
     UFUNCTION(BlueprintCallable) void SetOpen(bool bValue, bool bInstant = false);
+    void SetOpenSilently(bool bValue);
     UFUNCTION(BlueprintCallable) void ResetDoor();
     void Use();
 protected:
     virtual void BeginPlay() override;
+private:
+    void ApplyOpenState(bool bValue, bool bInstant, bool bPlaySound);
 };
 
 UCLASS()
@@ -137,6 +162,7 @@ class EX_1_API ALBPlayer : public AEX_1Character
     GENERATED_BODY()
 public:
     ALBPlayer();
+    virtual void CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult) override;
     virtual void Tick(float DeltaSeconds) override;
     virtual void SetupPlayerInputComponent(UInputComponent* Component) override;
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly) TObjectPtr<USpotLightComponent> Flashlight;
@@ -148,6 +174,7 @@ public:
     void InteractPressed();
     void InteractReleased();
     void ResetTransient();
+    void FaceCaptor();
     float DevWalkRemaining = 0;
     void Forward(float Value);
     void Back(float Value);
@@ -173,12 +200,7 @@ public:
     virtual void Tick(float DeltaSeconds) override;
     UPROPERTY(VisibleAnywhere) TObjectPtr<USceneComponent> BodyRoot;
     UPROPERTY(VisibleAnywhere) TObjectPtr<USceneComponent> GuardVisualRoot;
-    UPROPERTY(Transient) TObjectPtr<UStaticMeshComponent> GuardTorso;
-    UPROPERTY(Transient) TObjectPtr<UStaticMeshComponent> GuardHead;
-    UPROPERTY(Transient) TObjectPtr<UStaticMeshComponent> GuardArmL;
-    UPROPERTY(Transient) TObjectPtr<UStaticMeshComponent> GuardArmR;
-    UPROPERTY(Transient) TObjectPtr<UStaticMeshComponent> GuardLegL;
-    UPROPERTY(Transient) TObjectPtr<UStaticMeshComponent> GuardLegR;
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Last Broadcast") TObjectPtr<USkeletalMeshComponent> MonsterMesh;
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly) ELBEnemyState State = ELBEnemyState::Inactive;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Last Broadcast") TArray<FVector> PatrolPoints;
     UPROPERTY(Transient) TObjectPtr<ALBDirector> Director;
@@ -201,16 +223,20 @@ protected:
     float CellSize = 60.f;
     int32 PatrolIndex = 0, RouteIndex = 0;
     float LostSight = 0, Wait = 0, Repath = 0, StepTime = 0, LastSoundTime = -1000;
-    FVector LastAnimationLocation = FVector::ZeroVector;
-    bool bHasAnimationLocation = false;
-    float AnimationClock = 0, WalkPhase = 0, WalkBlend = 0;
     int32 LastSoundPriority = 0;
     FVector LastSeen;
-    void UpdateGuardAnimation(float DeltaSeconds, float ObservedSpeed);
+    void UpdateMonsterAnimation(float ObservedSpeed);
     void MoveAlongRoute(float DeltaSeconds, float Speed);
 };
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FLBStageChanged, ELBStage, NewStage);
+
+// Keep the unmixed gain so a change from mute can restore every active sound.
+struct FLBAudioVoice
+{
+    TWeakObjectPtr<UAudioComponent> Component;
+    float Gain;
+};
 
 UCLASS(Blueprintable)
 class EX_1_API ALBDirector : public AActor
@@ -220,6 +246,7 @@ public:
     ALBDirector();
     virtual void Tick(float DeltaSeconds) override;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Last Broadcast") TObjectPtr<ULBSettings> Settings;
+    UPROPERTY(Transient) TObjectPtr<ULBAudioPalette> AudioPalette;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Last Broadcast") FVector IntroSpawn = FVector(550,1850,96);
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Last Broadcast") FVector PowerRespawn = FVector(-1550,-1180,96);
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Last Broadcast") FVector EnemyStart = FVector(-800,-220,0);
@@ -245,7 +272,7 @@ public:
     UPROPERTY(Transient) TObjectPtr<UAudioComponent> RadioAudio;
     UPROPERTY(Transient) TObjectPtr<UAudioComponent> AmbientAudio;
     UPROPERTY(Transient) TObjectPtr<AActor> EndCameraActor;
-    // Menu modes: empty is gameplay. Title, Pause, Settings, Note, Puzzle, Failure, Complete.
+    // Menu modes: empty is gameplay. Title, Pause, Settings, ConfirmNew, ConfirmQuit, ConfirmTitle, Note, Puzzle, Failure, Complete.
     FString Menu = TEXT("Title"), ReturnMenu = TEXT("Title"), ModalTitle, ModalText;
     FString Toast, Subtitle;
     float ToastRemaining = 0, StageTime = 0, Grace = 0;
@@ -253,9 +280,12 @@ public:
     FName ActivePuzzle;
     int32 BroadcastSerial = 0;
     TArray<float> RecordedSteps;
-    TArray<TWeakObjectPtr<UAudioComponent>> AudioVoices;
+    TArray<FLBAudioVoice> AudioVoices;
     float EscapeElapsed = 0;
     FString SaveSlot = TEXT("LastBroadcast_Checkpoint_v2");
+    // Title preview is separate from the in-session retry checkpoint.
+    UPROPERTY(Transient) TObjectPtr<ULBCheckpoint> TitleSave;
+    bool bSaveFilePresent = false;
     UFUNCTION(BlueprintCallable) void SetStage(ELBStage NewStage);
     UFUNCTION(BlueprintCallable) void StartNewGame();
     UFUNCTION(BlueprintCallable) bool ContinueGame();
@@ -281,7 +311,7 @@ public:
     UFUNCTION(BlueprintCallable) ALBDevice* FindDevice(FName Id, ELBDevice Kind) const;
     void MenuAction(FName Action);
     void HandlePlayerStep();
-    void PlaySound(USoundBase* Sound, FVector Position, float Volume = 1.f, bool bSpatial = true);
+    UAudioComponent* PlaySound(USoundBase* Sound, FVector Position, float Volume = 1.f, bool bSpatial = true);
     void ApplyPreferences(bool bSave = false);
     void RefreshWorld();
     void ResetAudio();
@@ -290,17 +320,42 @@ public:
     bool IsDebugEnemyEnabled() const;
     void SetDebugEnemyEnabled(bool bEnabled);
     void PlayEnemySound(USoundBase* Sound, FVector Position, float Volume = 1.f, bool bSpatial = true);
+    USoundBase* NextEnemyFootstep();
+    USoundBase* EnemyAlert() const;
     void RunFunctionalTests();
+    float GetThreatStrength() const { return ThreatStrength; }
+    float ObjectiveNoticeOpacity() const;
+    void UpdateThreatFeedback(bool bDetected, float DeltaSeconds);
+    void SetThreatStrength(float Strength);
     float CaptureFade() const { return FMath::Clamp(FailureTime,0.f,1.f); }
 protected:
     virtual void BeginPlay() override;
-    float RadioRemaining = 0, FailureTime = -1, AlarmPulse = 0, EndStepTime = 0;
+    float RadioRemaining = 0, FailureTime = -1, EndStepTime = 0;
+    void RefreshTitleSave();
     bool bIntroVoicePlayed = false, bEndView = false;
     bool bIntroLightsCut = false;
+    TMap<TWeakObjectPtr<class ULightComponent>, float> OriginalPowerIntensity;
+    UPROPERTY(Transient) TObjectPtr<UMaterialInstanceDynamic> ShadowPrint;
+    float BaseGrain = 1.f, BaseStreak = 1.f, ThreatStrength = 0.f;
+    FString LastObjective;
+    float ObjectiveNoticeRemaining = 0.f;
+    void UpdateObjectiveNotice();
+    USoundBase* MonsterRecallSound() const;
+    void RefreshShadowPrint();
     int32 PlaybackIndex = 0;
     // Session-only debug override; never written to checkpoints or preferences.
     bool bDebugEnemyDisabled = false;
     TArray<TWeakObjectPtr<UAudioComponent>> EnemyAudioVoices;
+    UPROPERTY(Transient) TObjectPtr<UAudioComponent> OpeningAudio;
+    UPROPERTY(Transient) TObjectPtr<UAudioComponent> ChaseAudio;
+    float ChaseFadeRemaining = 0.f;
+    int32 EnemyFootstepIndex = 0;
+    void LoadAudioPalette();
+    UAudioComponent* StartAudioTrack(USoundBase* Sound, float Gain, float FadeSeconds, bool bUiSound = false);
+    void SetAmbience(USoundBase* Sound, float Gain);
+    void FadeAudioTrack(TObjectPtr<UAudioComponent>& Track, float Seconds);
+    void UpdateChaseAudio(float DeltaSeconds);
+    void SetIndoorAmbience();
     void FinishIntro();
     void FinishReveal();
     void FinishEnding();
@@ -321,6 +376,9 @@ public:
     UFUNCTION(Exec) void LBEnemy(int32 Enabled);
     void EscapeKey(); void EnterKey(); void SpaceKey(); void DebugKey(); void EnemyDebugKey();
     ALBDirector* Director() const;
+private:
+    void SelectBroadcastZone(int32 Index);
+    void MenuKey(FKey Key);
 };
 
 UCLASS()
@@ -328,16 +386,36 @@ class EX_1_API ALBHUD : public AHUD
 {
     GENERATED_BODY()
 public:
+    ALBHUD();
     virtual void DrawHUD() override;
     virtual void NotifyHitBoxClick(FName BoxName) override;
+    bool HandleMenuKey(ALBDirector& Director, FKey Key);
+    void OnMenuChanged(const FString& Previous, const FString& Current);
     UPROPERTY(Transient) TObjectPtr<UFont> KoreanFont;
 protected:
     void Text(const FString& Value, float X, float Y, float Size, FLinearColor Color = FLinearColor::White);
     void Wrapped(const FString& Value, float X, float& Y, float Width, float Size, FLinearColor Color = FLinearColor::White);
     void Rect(float X, float Y, float W, float H, FLinearColor Color);
-    void Button(FName Id, const FString& Label, float X, float Y, float W = 380.f);
+    void DrawGameplayHUD(const ALBDirector& Director);
+    void DrawPuzzleOrNote(const ALBDirector& Director);
+    UPROPERTY(Transient) TObjectPtr<UTexture2D> HudVignette;
+    UPROPERTY(Transient) TObjectPtr<UTexture2D> HudScanlines;
     float UI = 1.f;
-    int32 NoiseFrame = 0;
+private:
+    bool DrawMenu(ALBDirector& Director);
+    void ActivateMenuItem(ALBDirector& Director, FName Action);
+    void DragSetting(ALBDirector& Director, float MouseX, bool bCommit);
+
+    UPROPERTY(Transient) TObjectPtr<UTexture2D> TitleCorridor;
+    UPROPERTY(Transient) TObjectPtr<UTexture2D> TitleShade;
+    UPROPERTY(Transient) TObjectPtr<UTexture2D> PauseShade;
+    UPROPERTY(Transient) TObjectPtr<UTexture2D> TitleLines;
+    int32 FocusedItem = 0;
+    int32 ReturnItem = 0;
+    int32 DraggedSetting = INDEX_NONE;
+    float SliderStart = 0.f;
+    float SliderWidth = 0.f;
+    FVector2D LastPointer = FVector2D(-1, -1);
 };
 
 UCLASS()
@@ -349,6 +427,19 @@ public:
 };
 struct FLBPuzzleRuntime
 {
+    // Shared by puzzle validation, the wiring diagram and the archive ledger.
+    static constexpr int32 Circuits[6][2] = { {0,1}, {1,2}, {2,3}, {3,4}, {1,4}, {0,3} };
+    static constexpr int32 Weights[5] = { 6, 5, 4, 3, 2 };
+    static constexpr int32 Values[5] = { 35, 28, 25, 18, 10 };
+    static constexpr int32 Capacity = 10;
+    bool Powered(int32 Wire) const { return P01_Nodes[Circuits[Wire][0]] || P01_Nodes[Circuits[Wire][1]]; }
+    FIntPoint BagTotals() const
+    {
+        FIntPoint Sum(0, 0);
+        for (int32 I = 0; I < 5; ++I)
+            if (MIDA_Selected[I]) Sum += FIntPoint(Weights[I], Values[I]);
+        return Sum;
+    }
     bool P01_Nodes[5] = { false, false, false, false, false };
 
     bool MIDA_Selected[5] = { false, false, false, false, false };
