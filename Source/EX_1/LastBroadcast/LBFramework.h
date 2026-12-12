@@ -172,6 +172,13 @@ public:
     ALBEnemy();
     virtual void Tick(float DeltaSeconds) override;
     UPROPERTY(VisibleAnywhere) TObjectPtr<USceneComponent> BodyRoot;
+    UPROPERTY(VisibleAnywhere) TObjectPtr<USceneComponent> GuardVisualRoot;
+    UPROPERTY(Transient) TObjectPtr<UStaticMeshComponent> GuardTorso;
+    UPROPERTY(Transient) TObjectPtr<UStaticMeshComponent> GuardHead;
+    UPROPERTY(Transient) TObjectPtr<UStaticMeshComponent> GuardArmL;
+    UPROPERTY(Transient) TObjectPtr<UStaticMeshComponent> GuardArmR;
+    UPROPERTY(Transient) TObjectPtr<UStaticMeshComponent> GuardLegL;
+    UPROPERTY(Transient) TObjectPtr<UStaticMeshComponent> GuardLegR;
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly) ELBEnemyState State = ELBEnemyState::Inactive;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Last Broadcast") TArray<FVector> PatrolPoints;
     UPROPERTY(Transient) TObjectPtr<ALBDirector> Director;
@@ -194,8 +201,12 @@ protected:
     float CellSize = 60.f;
     int32 PatrolIndex = 0, RouteIndex = 0;
     float LostSight = 0, Wait = 0, Repath = 0, StepTime = 0, LastSoundTime = -1000;
+    FVector LastAnimationLocation = FVector::ZeroVector;
+    bool bHasAnimationLocation = false;
+    float AnimationClock = 0, WalkPhase = 0, WalkBlend = 0;
     int32 LastSoundPriority = 0;
     FVector LastSeen;
+    void UpdateGuardAnimation(float DeltaSeconds, float ObservedSpeed);
     void MoveAlongRoute(float DeltaSeconds, float Speed);
 };
 

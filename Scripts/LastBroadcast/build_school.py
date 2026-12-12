@@ -113,7 +113,7 @@ def box(name,pos,scale,mat='Wall',collision=True,folder='Architecture'):
     c.set_collision_profile_name('BlockAll' if collision else 'NoCollision');a.set_actor_scale3d(u.Vector(*(v/100 for v in scale)));count+=1;return a
 def text(name,value,pos,yaw=90,size=23,color=(.75,.85,.74),folder='Signs'):
     a=label(actors.spawn_actor_from_class(u.TextRenderActor,u.Vector(*pos),u.Rotator(pitch=0,yaw=yaw+180,roll=0)),name,folder)
-    c=a.text_render;c.set_text(value);c.set_world_size(size);c.set_text_render_color(u.Color(*(int(v*255) for v in color),255));c.set_horizontal_alignment(u.HorizTextAligment.EHTA_CENTER);return a
+    c=a.text_render;c.set_font(load('/Engine/EngineFonts/DroidSansMono'));c.set_text(value);c.set_world_size(size);c.set_text_render_color(u.Color(*(int(v*255) for v in color),255));c.set_horizontal_alignment(u.HorizTextAligment.EHTA_CENTER);return a
 def light(name,pos,intensity=1700,color=(.62,.78,.65),radius=950,powered=False):
     a=label(actors.spawn_actor_from_class(u.PointLight,u.Vector(*pos)),name,'Lighting')
     c=a.point_light_component;c.set_intensity(intensity*.02);c.set_attenuation_radius(radius);c.set_light_color(u.LinearColor(*color,1));c.set_cast_shadows(powered or name.startswith('Courtyard'))

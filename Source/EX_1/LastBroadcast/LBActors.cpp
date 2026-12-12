@@ -9,6 +9,7 @@
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Kismet/GameplayStatics.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "UObject/ConstructorHelpers.h"
 
 ALBDevice::ALBDevice()
 {
@@ -179,20 +180,59 @@ ALBEnemy::ALBEnemy()
 {
     PrimaryActorTick.bCanEverTick = true;
     BodyRoot = CreateDefaultSubobject<USceneComponent>(TEXT("Body")); SetRootComponent(BodyRoot);
+    GuardVisualRoot = CreateDefaultSubobject<USceneComponent>(TEXT("GuardVisualRoot")); GuardVisualRoot->SetupAttachment(BodyRoot);
     static ConstructorHelpers::FObjectFinder<UStaticMesh> Cube(TEXT("/Engine/BasicShapes/Cube"));
     static ConstructorHelpers::FObjectFinder<UStaticMesh> Sphere(TEXT("/Engine/BasicShapes/Sphere"));
-    const struct { const TCHAR* Name; FVector Position; FVector Scale; } Pieces[] = {
-        {TEXT("Torso"),{0,0,120},{.34f,.58f,.72f}}, {TEXT("Head"),{0,0,178},{.34f,.34f,.39f}},
-        {TEXT("LegL"),{0,-17,44},{.19f,.20f,.88f}}, {TEXT("LegR"),{0,17,44},{.19f,.20f,.88f}},
-        {TEXT("ArmL"),{0,-40,106},{.15f,.17f,.92f}}, {TEXT("ArmR"),{0,40,106},{.15f,.17f,.92f}}
+    static ConstructorHelpers::FObjectFinder<UStaticMesh> Cylinder(TEXT("/Engine/BasicShapes/Cylinder"));
+    static ConstructorHelpers::FObjectFinder<UMaterialInterface> GuardMaterial(TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
+    const FLinearColor Uniform(.025f,.045f,.060f), Pants(.035f,.045f,.052f), Black(.006f,.009f,.012f);
+    const FLinearColor Skin(.24f,.255f,.23f), Brass(.38f,.27f,.10f), Reflective(.32f,.29f,.18f), Metal(.22f,.25f,.24f);
+    const struct { const TCHAR* Name; FVector Position; FVector Scale; FLinearColor Color; uint8 Shape; FRotator Rotation; } Pieces[] = {
+        {TEXT("Torso"),{0,0,120},{.34f,.58f,.72f},Uniform,0,FRotator::ZeroRotator},
+        {TEXT("Neck"),{0,0,158},{.14f,.16f,.12f},Skin,1,FRotator::ZeroRotator},
+        {TEXT("Head"),{0,0,178},{.30f,.31f,.34f},Skin,1,FRotator::ZeroRotator},
+        {TEXT("FaceShadow"),{16,0,180},{.045f,.235f,.115f},Black,0,FRotator::ZeroRotator},
+        {TEXT("CapCrown"),{0,0,199},{.31f,.34f,.12f},Uniform,0,FRotator::ZeroRotator},
+        {TEXT("CapBrim"),{15,0,192},{.44f,.40f,.035f},Black,0,FRotator::ZeroRotator},
+        {TEXT("LegL"),{0,-17,44},{.19f,.20f,.88f},Pants,2,FRotator::ZeroRotator},
+        {TEXT("LegR"),{0,17,44},{.19f,.20f,.88f},Pants,2,FRotator::ZeroRotator},
+        {TEXT("ArmL"),{0,-40,106},{.15f,.17f,.92f},Uniform,2,FRotator::ZeroRotator},
+        {TEXT("ArmR"),{0,40,106},{.15f,.17f,.92f},Uniform,2,FRotator::ZeroRotator},
+        {TEXT("SleeveBandL"),{0,-40,101},{.158f,.178f,.035f},Reflective,0,FRotator::ZeroRotator},
+        {TEXT("SleeveBandR"),{0,40,101},{.158f,.178f,.035f},Reflective,0,FRotator::ZeroRotator},
+        {TEXT("BootL"),{6,-17,9},{.38f,.23f,.14f},Black,0,FRotator::ZeroRotator},
+        {TEXT("BootR"),{6,17,9},{.38f,.23f,.14f},Black,0,FRotator::ZeroRotator},
+        {TEXT("DutyBelt"),{0,0,91},{.36f,.62f,.075f},Black,0,FRotator::ZeroRotator},
+        {TEXT("BeltBuckle"),{18,0,91},{.035f,.12f,.09f},Brass,0,FRotator::ZeroRotator},
+        {TEXT("Badge"),{18,0,134},{.035f,.105f,.11f},Brass,0,FRotator::ZeroRotator},
+        {TEXT("ShoulderL"),{0,-27,153},{.30f,.17f,.055f},Uniform,0,FRotator::ZeroRotator},
+        {TEXT("ShoulderR"),{0,27,153},{.30f,.17f,.055f},Uniform,0,FRotator::ZeroRotator},
+        {TEXT("Radio"),{12,-25,145},{.12f,.115f,.17f},Black,0,FRotator::ZeroRotator},
+        {TEXT("RadioAntenna"),{12,-28,160},{.018f,.018f,.12f},Metal,2,FRotator::ZeroRotator},
+        {TEXT("Flashlight"),{13,49,54},{.065f,.065f,.25f},Metal,2,FRotator(0,90,0)},
+        {TEXT("FlashlightLens"),{27,49,54},{.07f,.07f,.07f},FLinearColor(.48f,.38f,.19f),1,FRotator::ZeroRotator},
+        {TEXT("GloveL"),{0,-40,57},{.10f,.11f,.12f},Black,1,FRotator::ZeroRotator},
+        {TEXT("GloveR"),{0,40,57},{.10f,.11f,.12f},Black,1,FRotator::ZeroRotator}
     };
     for (const auto& Piece : Pieces)
     {
-        auto* Mesh = CreateDefaultSubobject<UStaticMeshComponent>(Piece.Name); Mesh->SetupAttachment(BodyRoot);
-        Mesh->SetStaticMesh(Piece.Name == FString(TEXT("Head")) ? Sphere.Object : Cube.Object);
-        Mesh->SetRelativeLocation(Piece.Position); Mesh->SetRelativeScale3D(Piece.Scale);
+        auto* Mesh = CreateDefaultSubobject<UStaticMeshComponent>(Piece.Name); Mesh->SetupAttachment(GuardVisualRoot);
+        Mesh->SetStaticMesh(Piece.Shape == 1 ? Sphere.Object : Piece.Shape == 2 ? Cylinder.Object : Cube.Object);
+        Mesh->SetRelativeLocation(Piece.Position); Mesh->SetRelativeRotation(Piece.Rotation); Mesh->SetRelativeScale3D(Piece.Scale);
+        if (GuardMaterial.Succeeded())
+        {
+            if (UMaterialInstanceDynamic* Tint = Mesh->CreateAndSetMaterialInstanceDynamicFromMaterial(0, GuardMaterial.Object))
+                Tint->SetVectorParameterValue(TEXT("Color"), Piece.Color);
+        }
         Mesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
         Mesh->SetCanEverAffectNavigation(false);
+        const FName PieceName(Piece.Name);
+        if (PieceName == TEXT("Torso")) GuardTorso = Mesh;
+        else if (PieceName == TEXT("Head")) GuardHead = Mesh;
+        else if (PieceName == TEXT("ArmL")) GuardArmL = Mesh;
+        else if (PieceName == TEXT("ArmR")) GuardArmR = Mesh;
+        else if (PieceName == TEXT("LegL")) GuardLegL = Mesh;
+        else if (PieceName == TEXT("LegR")) GuardLegR = Mesh;
     }
 }
 void ALBEnemy::BeginPlay()
@@ -212,7 +252,9 @@ bool ALBEnemy::ClearPath(FVector From,FVector To,bool bDoorsBlock) const
         Objects.AddObjectTypesToQuery(ECC_WorldDynamic);
         if(Director)for(ALBDoor* Door:Director->Doors)if(Door->bOpen)Params.AddIgnoredActor(Door);
     }
-    return !GetWorld()->SweepSingleByObjectType(Hit,From+FVector(0,0,95),To+FVector(0,0,95),FQuat::Identity,Objects,FCollisionShape::MakeCapsule(28,75),Params);
+    // The guard is a wide, roughly 210 cm tall visual. Keep the route clearance
+    // capsule close to that silhouette so corner-cutting cannot push it into walls.
+    return !GetWorld()->SweepSingleByObjectType(Hit,From+FVector(0,0,110),To+FVector(0,0,110),FQuat::Identity,Objects,FCollisionShape::MakeCapsule(42,105),Params);
 }
 void ALBEnemy::BuildNavigation()
 {
@@ -313,8 +355,33 @@ void ALBEnemy::ResetEnemy(const FTransform& Transform,ELBEnemyState NewState)
     if(Director&&!Director->IsDebugEnemyEnabled())NewState=ELBEnemyState::Inactive;
     SetActorTransform(Transform); State=NewState; Target=GetActorLocation();
     bSeesPlayer=false; Wait=0; LostSight=0; Repath=0; StepTime=0; Route.Reset(); RouteIndex=0; LastSoundTime=-1000; LastSoundPriority=0;
+    LastAnimationLocation=GetActorLocation(); bHasAnimationLocation=true; WalkBlend=0;
+    if(GuardVisualRoot)GuardVisualRoot->SetRelativeLocation(FVector::ZeroVector);
     SetActorEnableCollision(NewState!=ELBEnemyState::Inactive);
     SetActorHiddenInGame(NewState==ELBEnemyState::Inactive);
+}
+void ALBEnemy::UpdateGuardAnimation(float DT,float ObservedSpeed)
+{
+    AnimationClock+=DT;
+    const bool bWalking=ObservedSpeed>12.f;
+    WalkBlend=FMath::FInterpTo(WalkBlend,bWalking?1.f:0.f,DT,bWalking?7.f:4.5f);
+    const float SpeedAlpha=FMath::Clamp(ObservedSpeed/320.f,.3f,1.f);
+    WalkPhase=FMath::Fmod(WalkPhase+DT*FMath::Lerp(6.5f,13.5f,SpeedAlpha)*WalkBlend,2.f*PI);
+    const float Stride=FMath::Sin(WalkPhase);
+    const float IdleBreath=FMath::Sin(AnimationClock*2.1f);
+    const float IdleSway=FMath::Sin(AnimationClock*.8f);
+    const float WalkBob=FMath::Abs(FMath::Sin(WalkPhase))*3.2f*WalkBlend;
+    if(GuardVisualRoot)GuardVisualRoot->SetRelativeLocation(FVector(0,0,WalkBob+IdleBreath*.55f));
+    if(GuardTorso)GuardTorso->SetRelativeRotation(FRotator(IdleBreath*.45f+FMath::Sin(WalkPhase*2.f)*2.1f*WalkBlend,0,Stride*1.0f*WalkBlend));
+    if(GuardHead)
+    {
+        const float LookAround=(State==ELBEnemyState::Search||State==ELBEnemyState::Investigate)?IdleSway*3.5f:IdleSway*1.2f;
+        GuardHead->SetRelativeRotation(FRotator(IdleBreath*.3f+FMath::Sin(WalkPhase*2.f+.35f)*1.5f*WalkBlend,LookAround*(1.f-WalkBlend),0));
+    }
+    if(GuardArmL)GuardArmL->SetRelativeRotation(FRotator(-Stride*19.f*WalkBlend+IdleSway*.8f*(1.f-WalkBlend),0,0));
+    if(GuardArmR)GuardArmR->SetRelativeRotation(FRotator(Stride*19.f*WalkBlend-IdleSway*.8f*(1.f-WalkBlend),0,0));
+    if(GuardLegL)GuardLegL->SetRelativeRotation(FRotator(Stride*22.f*WalkBlend,0,0));
+    if(GuardLegR)GuardLegR->SetRelativeRotation(FRotator(-Stride*22.f*WalkBlend,0,0));
 }
 void ALBEnemy::MoveAlongRoute(float DT,float Speed)
 {
@@ -336,8 +403,6 @@ void ALBEnemy::MoveAlongRoute(float DT,float Speed)
     if(ClearPath(GetActorLocation(),Next))
     {
         SetActorLocation(Next); SetActorRotation(FRotator(0,Delta.Rotation().Yaw,0));
-        float Bob=FMath::Sin(GetWorld()->TimeSeconds*6.f)*1.7f;
-        BodyRoot->SetRelativeScale3D(FVector(1,1,1.f+Bob*.001f));
         StepTime-=DT;
         if(StepTime<=0) {StepTime=(State==ELBEnemyState::Chase||State==ELBEnemyState::FinalChase)?.4f:.7f;Director->PlayEnemySound(Director->Settings->Footstep,GetActorLocation(),.85f);}
     }
@@ -347,6 +412,10 @@ void ALBEnemy::Tick(float DT)
 {
     Super::Tick(DT);
     if(!Director||!Director->IsEnemyActive()||Director->Grace>0)return;
+    const FVector CurrentAnimationLocation=GetActorLocation();
+    const float ObservedSpeed=bHasAnimationLocation?FVector::Dist2D(CurrentAnimationLocation,LastAnimationLocation)/FMath::Max(DT,KINDA_SMALL_NUMBER):0.f;
+    LastAnimationLocation=CurrentAnimationLocation; bHasAnimationLocation=true;
+    UpdateGuardAnimation(DT,ObservedSpeed);
     const ULBSettings* S=Director->Settings;
     SetActorHiddenInGame(false);
     bSeesPlayer=HasSight();

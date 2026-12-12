@@ -663,7 +663,52 @@ void ALBDirector::Tick(float DT)
     {
         if (StageTime >= 1 && !bEndView)
         {
-            bEndView = true;if (auto* PC = UGameplayStatics::GetPlayerController(this, 0))PC->SetViewTarget(EndCameraActor);
+            bEndView = true;
+            if (Enemy)
+            {
+                // Use the actual cinematic camera transform: placed directors can
+                // override EndingCamera, so a saved checkpoint may be off-screen.
+                const FVector CameraLocation = IsValid(EndCameraActor) ?
+                    EndCameraActor->GetActorLocation() : EndingCamera;
+                const FVector CameraForward = IsValid(EndCameraActor) ?
+                    EndCameraActor->GetActorForwardVector() : EndingRotation.Vector();
+                const FVector OriginalEnemyLocation = Enemy->GetActorLocation();
+                FVector GuardLocation = OriginalEnemyLocation;
+                bool bFoundClearShot = false;
+                FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(LBEndingGuardShot), true);
+                TraceParams.AddIgnoredActor(this);
+                TraceParams.AddIgnoredActor(Enemy);
+                if (Player) TraceParams.AddIgnoredActor(Player);
+
+                // Pick the nearest unobstructed point on the camera's sightline.
+                // This keeps the guard visible even when the map uses an overridden
+                // camera placement, and avoids placing it behind a nearby wall.
+                for (const float Distance : { 400.f, 550.f, 750.f, 950.f })
+                {
+                    const FVector AimPoint = CameraLocation + CameraForward * Distance;
+                    FVector Candidate(AimPoint.X, AimPoint.Y, OriginalEnemyLocation.Z);
+                    const FVector GuardCenter = Candidate + FVector(0, 0, 150.f);
+                    FHitResult Hit;
+                    if (!GetWorld()->LineTraceSingleByChannel(Hit, CameraLocation, GuardCenter, ECC_Visibility, TraceParams))
+                    {
+                        GuardLocation = Candidate;
+                        bFoundClearShot = true;
+                        break;
+                    }
+                }
+                if (!bFoundClearShot)
+                {
+                    const FVector AimPoint = CameraLocation + CameraForward * 350.f;
+                    GuardLocation = FVector(AimPoint.X, AimPoint.Y, OriginalEnemyLocation.Z);
+                }
+                Enemy->SetActorLocation(GuardLocation);
+                FRotator GuardFacing = (CameraLocation - GuardLocation).Rotation();
+                GuardFacing.Pitch = 0.f;GuardFacing.Roll = 0.f;
+                Enemy->SetActorRotation(GuardFacing);
+                Enemy->State = ELBEnemyState::Stopped;
+                Enemy->SetActorHiddenInGame(false);
+            }
+            if (auto* PC = UGameplayStatics::GetPlayerController(this, 0))PC->SetViewTarget(EndCameraActor);
         }
         if (StageTime >= 1 && StageTime < 5)
         {
