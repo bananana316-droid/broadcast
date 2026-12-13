@@ -24,6 +24,7 @@ def asset(name,folder,cls,factory):
 tasks=[]
 for ext,folder in [('png','Textures'),('wav','Audio')]:
     for source in (ROOT/'Content/LastBroadcast/SourceAssets').glob('*.'+ext):
+        if source.name == 'TitleCorridor.png':continue  # Menu artwork is imported separately as a UI texture.
         t=u.AssetImportTask();t.filename=str(source);t.destination_path=BASE+'/'+folder;t.destination_name=source.stem;t.automated=True;t.replace_existing=True;t.save=True;tasks.append(t)
 tools.import_asset_tasks(tasks)
 for t in tasks:
@@ -84,8 +85,14 @@ u.get_default_object(bpgame.generated_class()).set_editor_property('default_pawn
 
 fac=u.DataAssetFactory();fac.set_editor_property('data_asset_class',u.LBSettings)
 tuning=asset('DA_PrototypeTuning','',u.LBSettings,fac)
-for prop,name in [('chime','Chime'),('intro_voice','IntroVoice'),('footstep','Footstep'),('door_sound','Door'),('alarm','Alarm'),('warning','Warning'),('hum','Hum')]:
-    tuning.set_editor_property(prop,load(BASE+'/Audio/'+name))
+# The school PA uses the four-note chime. S_RadioLure is the monster's reveal.
+tuning.set_editor_property('chime',load(BASE+'/Audio/Chime'))
+for prop,name in [('footstep','S_PlayerStep'),('door_sound','S_WoodenDoor'),
+                  ('alarm','S_PuzzleClick'),('warning','S_EnemyDetected'),('hum','S_OutdoorWind')]:
+    sound=load(BASE+'/Audio/Provided/'+name)
+    if not sound:raise RuntimeError('Missing supplied sound: '+name)
+    tuning.set_editor_property(prop,sound)
+tuning.set_editor_property('intro_voice',load(BASE+'/Audio/IntroVoice'))
 with wave.open(str(ROOT/'Content/LastBroadcast/SourceAssets/IntroVoice.wav')) as voice:
     tuning.set_editor_property('intro_time',max(10.,math.ceil(voice.getnframes()/voice.getframerate())+4.))
 tuning.set_editor_property('required_puzzle_ids',['MID_A','MID_B'])
@@ -114,9 +121,9 @@ def box(name,pos,scale,mat='Wall',collision=True,folder='Architecture'):
 def text(name,value,pos,yaw=90,size=23,color=(.75,.85,.74),folder='Signs'):
     a=label(actors.spawn_actor_from_class(u.TextRenderActor,u.Vector(*pos),u.Rotator(pitch=0,yaw=yaw+180,roll=0)),name,folder)
     c=a.text_render;c.set_font(load('/Engine/EngineFonts/DroidSansMono'));c.set_text(value);c.set_world_size(size);c.set_text_render_color(u.Color(*(int(v*255) for v in color),255));c.set_horizontal_alignment(u.HorizTextAligment.EHTA_CENTER);return a
-def light(name,pos,intensity=1700,color=(.62,.78,.65),radius=950,powered=False):
+def light(name,pos,intensity=1700,color=(.62,.78,.65),radius=950,powered=False,cast_shadows=False):
     a=label(actors.spawn_actor_from_class(u.PointLight,u.Vector(*pos)),name,'Lighting')
-    c=a.point_light_component;c.set_intensity(intensity*.02);c.set_attenuation_radius(radius);c.set_light_color(u.LinearColor(*color,1));c.set_cast_shadows(powered or name.startswith('Courtyard'))
+    c=a.point_light_component;c.set_intensity(intensity*.02);c.set_attenuation_radius(radius);c.set_light_color(u.LinearColor(*color,1));c.set_cast_shadows(cast_shadows)
     if powered:a.tags=['LB_Power'];c.set_visibility(False)
     return a
 def wall_y(name,y,x1,x2,openings=()):
@@ -188,10 +195,31 @@ for room,cx in [('Class1',-100),('Class2',1250)]:
     text(room+'_sign',room.upper(),(cx,-583,265),90,25)
     light(room+'_powered',(cx,-1020,285),3800,(.65,.8,.67),1000,True)
     box(room+'_lamp',(cx,-1000,345),(200,32,5),'Lamp',False)
-for x in [-1440,-520]:
-    for y in [100,600]:
-        box('Archive_shelf',(x,y,110),(110,320,220),'DarkWood',True,'Furniture')
-        for z in [45,100,155,210]:box('Shelf_books',(x-2,y,z),(112,280,22),'Paper',False,'Furniture')
+def archive_bookcases():
+    # Two bays, back to back. Keep each original 110 x 320 x 220 cm footprint.
+    models = [load(BASE+'/Bookcase/SM_SchoolBookcase'+suffix) for suffix in ('', '_B', '_C')]
+    for x in (-1440, -520):
+        for y in (100, 600):
+            for side in (-1, 1):
+                for bay in (-1, 1):
+                    # Each pair has a different arrangement of binders, folders and books.
+                    layout = 0 if bay*side == (1 if y == 100 else -1) else (1 if x == -1440 else 2)
+                    mesh = models[layout]
+                    bounds = mesh.get_bounds()
+                    e, o = bounds.box_extent, bounds.origin
+                    scale = u.Vector(80/e.x, 27.5/e.y, 110/e.z)
+                    # Mesh faces +Y. Rotate each side toward its aisle and correct the off-centre pivot.
+                    pos = u.Vector(x + side*(27.5-o.y*scale.y), y + bay*80 + side*o.x*scale.x, 110-o.z*scale.z)
+                    rot = u.Rotator(yaw=-90*side)
+                    name = 'Archive_Bookcase_%s_%s_%s_%s' % ('W' if x == -1440 else 'E',
+                            'N' if y == 100 else 'S', 'East' if side > 0 else 'West', 1 if bay < 0 else 2)
+                    actor = label(actors.spawn_actor_from_class(u.StaticMeshActor, pos, rot), name, 'Furniture')
+                    component = actor.static_mesh_component
+                    component.set_static_mesh(mesh)
+                    component.set_editor_property('mobility', u.ComponentMobility.STATIC)
+                    component.set_collision_profile_name('BlockAll')
+                    actor.set_actor_scale3d(scale)
+archive_bookcases()
 for x,y in [(520,60),(1110,60),(520,650),(1110,650)]:desk(x,y,True)
 box('Power_cabinets',(-1800,-1150,120),(150,170,240),'Metal',True,'Furniture')
 box('Broadcast_table',(2480,850,75),(500,90,150),'DarkWood',True,'Furniture')
@@ -204,16 +232,17 @@ text('Outside_school','OLD SCHOOL  /  ANNEX',(450,1420,280),90,42,(.46,.73,.62))
 text('Exit_sign','EXIT',(1700,1425,285),-90,28,(.2,1,.55))
 text('Exit_outer','EXIT',(1700,1978,280),90,28,(.2,1,.55))
 text('Prep_sign','BROADCAST PREP',(2390,-280,260),90,22)
+shadow_corridor_lights = {(-300,-420), (-1700,1220), (1830,1220)}
 for x in [-1700,-1000,-300,500,1250,1830]:
     for y in [-420,1220]:
         light('Emergency_blue',(x,y,265),550,(.17,.35,.65),700)
-        light('Corridor_power',(x,y,290),1400,(.55,.75,.57),800,True)
+        light('Corridor_power',(x,y,290),1400,(.55,.75,.57),800,powered=True,cast_shadows=(x,y) in shadow_corridor_lights)
         box('Fluorescent',(x,y,347),(140,24,5),'Lamp',False)
 for name,pos,color in [('Archive',(-1000,350,280),(.45,.65,.55)),('Office',(900,350,280),(.6,.68,.55)),('Power',(-1450,-1000,280),(.35,.52,.65)),('Broadcast',(2450,1020,285),(.55,.72,.60)),('Prep',(2400,100,285),(.35,.45,.65))]:light(name+'_light',pos,2600,color,1100,True)
 light('Entrance_red',(1700,1800,270),2600,(1,.035,.015),700)
 light('Broadcast_emergency',(2400,1200,270),800,(.14,.4,.24),800)
-light('Courtyard_red',(500,2300,400),18000,(.8,.035,.015),2200)
-light('Courtyard_blue',(1800,2200,450),12000,(.12,.2,.7),1500)
+light('Courtyard_red',(500,2300,400),18000,(.8,.035,.015),2200,cast_shadows=True)
+light('Courtyard_blue',(1800,2200,450),12000,(.12,.2,.7),1500,cast_shadows=True)
 
 note=device('POWER_CLUE',u.LBDeviceKind.NOTE,'전력 복구 단서',(-100,-1370,145),(70,5,44),'Paper',requires=False,note='배전실 설비 점검 기록\n\n현관 비상 개방 장치는 교내 방송 전원과 연결되어 있다.\n먼저 배전실의 전력을 복구해야 한다.\n\n퍼즐의 실제 단서와 풀이 방식은 후속 기획에서 확정한다.')
 text('Clue_label','MAINTENANCE NOTE',(-100,-1360,191),90,13)

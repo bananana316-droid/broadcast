@@ -6,6 +6,9 @@
 #include "Engine/Light.h"
 #include "EngineUtils.h"
 #include "Kismet/GameplayStatics.h"
+#include "Materials/MaterialInterface.h"
+#include "Materials/MaterialInstanceDynamic.h"
+#include "Misc/App.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
@@ -42,13 +45,11 @@ void FLBPuzzleRuntime::Reset(FName PuzzleId)
 
 int32 FLBPuzzleRuntime::ComputeKnapsackDP() const
 {
-    const int32 Weights[5] = { 6, 5, 4, 3, 2 };
-    const int32 Values[5] = { 35, 28, 25, 18, 10 };
-    int32 DP[6][11] = {};
+    int32 DP[6][Capacity + 1] = {};
 
     for (int32 i = 1; i <= 5; ++i)
     {
-        for (int32 w = 0; w <= 10; ++w)
+        for (int32 w = 0; w <= Capacity; ++w)
         {
             if (Weights[i - 1] <= w)
                 DP[i][w] = FMath::Max(DP[i - 1][w], DP[i - 1][w - Weights[i - 1]] + Values[i - 1]);
@@ -56,7 +57,7 @@ int32 FLBPuzzleRuntime::ComputeKnapsackDP() const
                 DP[i][w] = DP[i - 1][w];
         }
     }
-    return DP[5][10];
+    return DP[5][Capacity];
 }
 
 bool FLBPuzzleRuntime::CheckBacktrackSolvable(int32 R, int32 C, bool Vis[4][4]) const
@@ -89,6 +90,7 @@ void ALBDirector::BeginPlay()
 {
     Super::BeginPlay();
     if (!Settings)Settings = NewObject<ULBSettings>(this);
+    LoadAudioPalette();
     for (TActorIterator<ALBDevice> It(GetWorld());It;++It)Devices.Add(*It);
     for (TActorIterator<ALBDoor> It(GetWorld());It;++It)Doors.Add(*It);
     for (TActorIterator<ALBEnemy> It(GetWorld());It;++It) { Enemy = *It;Enemy->Director = this;break; }
@@ -97,6 +99,22 @@ void ALBDirector::BeginPlay()
     Preferences = Cast<ULBPreferences>(UGameplayStatics::LoadGameFromSlot(TEXT("LastBroadcast_Preferences"), 0));
     if (!Preferences)Preferences = NewObject<ULBPreferences>(this);
     bTestMode = FParse::Param(FCommandLine::Get(), TEXT("LBFunctionalTest"));
+    // LastBroadcast/UI is always cooked. Keep this filter local to the gameplay camera.
+    if (!IsRunningDedicatedServer())
+    {
+        UMaterialInterface* Preset = LoadObject<UMaterialInterface>(nullptr,
+            TEXT("/Game/LastBroadcast/UI/MI_LB_ShadowPrint.MI_LB_ShadowPrint"));
+#if WITH_EDITOR
+        // Resolve the shader once at startup, before a fresh editor can show its fallback pass.
+        if (Preset && FApp::CanEverRender()) Preset->EnsureIsComplete();
+#endif
+        if (Preset)
+        {
+            ShadowPrint = UMaterialInstanceDynamic::Create(Preset, this);
+            BaseGrain = ShadowPrint->K2_GetScalarParameterValue(TEXT("GrainStrength"));
+            BaseStreak = ShadowPrint->K2_GetScalarParameterValue(TEXT("StreakStrength"));
+        }
+    }
     if (bTestMode)SaveSlot = TEXT("LastBroadcast_Automation_Isolated");
     else if (FParse::Param(FCommandLine::Get(), TEXT("LBVisualTest")))SaveSlot = TEXT("LastBroadcast_Visual_Isolated");
     ApplyPreferences(); RefreshWorld();
@@ -143,6 +161,8 @@ void ALBDirector::SetDebugEnemyEnabled(bool bEnabled)
     bDebugEnemyDisabled = !bEnabled;
     for (auto Voice : EnemyAudioVoices)if (Voice.IsValid())Voice->Stop();
     EnemyAudioVoices.Reset();
+    ChaseAudio = nullptr;
+    ChaseFadeRemaining = 0.f;
     const bool bCanResume = bEnabled && bPower && !bCaptured && !bSucceeded &&
         (Stage == ELBStage::Objectives || Stage == ELBStage::Ready || Stage == ELBStage::Unlocking || Stage == ELBStage::Escape);
     if (Enemy)
@@ -162,18 +182,27 @@ void ALBDirector::SetDebugEnemyEnabled(bool bEnabled)
 void ALBDirector::SetStage(ELBStage NewStage)
 {
     Stage = NewStage;StageTime = 0;
+    UpdateObjectiveNotice();
+    RefreshShadowPrint();
     OnStageChanged.Broadcast(Stage);
     UE_LOG(LogTemp, Display, TEXT("LB_STAGE %s"), *UEnum::GetValueAsString(Stage));
 }
 void ALBDirector::Notify(const FString& Text, float Seconds) { Toast = Text;ToastRemaining = Seconds; }
 void ALBDirector::SetMenu(const FString& NewMenu)
 {
+    if (NewMenu == TEXT("Title")) RefreshTitleSave();
+    else TitleSave = nullptr;
     if (Stage == ELBStage::Unlocking)CancelExitUnlock();
     if (Player) { Player->bInteractHeld = false;Player->GetCharacterMovement()->StopMovementImmediately(); }
+    if (Menu == TEXT("Settings") && Menu != NewMenu) ApplyPreferences(true);
+    if (APlayerController* PC = UGameplayStatics::GetPlayerController(this, 0))
+        if (ALBHUD* HUD = Cast<ALBHUD>(PC->GetHUD())) HUD->OnMenuChanged(Menu, NewMenu);
     Menu = NewMenu;
+    RefreshShadowPrint();
     const bool bFreeze = !Menu.IsEmpty() && Menu != TEXT("Puzzle");
     UGameplayStatics::SetGamePaused(this, bFreeze);
-    for (auto Voice : AudioVoices)if (Voice.IsValid())Voice->SetPaused(bFreeze);
+    for (const FLBAudioVoice& Voice : AudioVoices)
+        if (auto* Component = Voice.Component.Get()) Component->SetPaused(bFreeze);
     if (APlayerController* PC = UGameplayStatics::GetPlayerController(this, 0))
     {
         PC->bShowMouseCursor = !Menu.IsEmpty();PC->bEnableClickEvents = !Menu.IsEmpty();PC->bEnableMouseOverEvents = !Menu.IsEmpty();
@@ -183,25 +212,72 @@ void ALBDirector::SetMenu(const FString& NewMenu)
 }
 void ALBDirector::ResetAudio()
 {
-    for (auto Voice : AudioVoices)if (Voice.IsValid())Voice->Stop();
+    for (const FLBAudioVoice& Voice : AudioVoices)
+        if (auto* Component = Voice.Component.Get()) Component->Stop();
     AudioVoices.Reset();RadioAudio = nullptr;AmbientAudio = nullptr;
+    OpeningAudio = nullptr;
+    ChaseAudio = nullptr;
+    ChaseFadeRemaining = 0.f;
+    EnemyFootstepIndex = 0;
     EnemyAudioVoices.Reset();
     RadioRemaining = 0;PlayingZone = NAME_None;
 }
-void ALBDirector::PlaySound(USoundBase* Sound, FVector Position, float Volume, bool bSpatial)
+UAudioComponent* ALBDirector::PlaySound(USoundBase* Sound, FVector Position, float Volume, bool bSpatial)
 {
-    if (!Sound || bTestMode || !Preferences)return;
-    UAudioComponent* Voice = bSpatial ? UGameplayStatics::SpawnSoundAtLocation(this, Sound, Position, FRotator::ZeroRotator, Volume * Preferences->Volume) : UGameplayStatics::SpawnSound2D(this, Sound, Volume * Preferences->Volume);
-    if (Voice) AudioVoices.Add(Voice);
+    if (!Sound || bTestMode || !Preferences) return nullptr;
+    const float Gain = Volume * Preferences->Volume;
+    UAudioComponent* Voice = bSpatial
+        ? UGameplayStatics::SpawnSoundAtLocation(this, Sound, Position, FRotator::ZeroRotator, Gain)
+        : UGameplayStatics::SpawnSound2D(this, Sound, Gain);
+    if (Voice) AudioVoices.Add(FLBAudioVoice{Voice, Volume});
+    return Voice;
 }
 void ALBDirector::PlayEnemySound(USoundBase* Sound, FVector Position, float Volume, bool bSpatial)
 {
-    if (!IsDebugEnemyEnabled())return;
-    const int32 PreviousCount = AudioVoices.Num();
-    PlaySound(Sound, Position, Volume, bSpatial);
-    if (AudioVoices.Num() > PreviousCount)EnemyAudioVoices.Add(AudioVoices.Last());
+    if (!Sound || !IsDebugEnemyEnabled()) return;
     EnemyAudioVoices.RemoveAll([](const TWeakObjectPtr<UAudioComponent>& Voice) {return !Voice.IsValid();});
+    if (Sound == EnemyAlert())
+    {
+        for (const auto& Voice : EnemyAudioVoices)
+            if (Voice->GetSound() == Sound && Voice->IsPlaying()) return;
+    }
+    if (auto* Voice = PlaySound(Sound, Position, Volume, bSpatial)) EnemyAudioVoices.Add(Voice);
 }
+void ALBDirector::SetThreatStrength(float Strength)
+{
+    Strength = FMath::Clamp(Strength, 0.f, 1.f);
+    if (ThreatStrength == Strength) return;
+    ThreatStrength = Strength;
+    if (ShadowPrint)
+    {
+        ShadowPrint->SetScalarParameterValue(TEXT("GrainStrength"), BaseGrain * (1.f + 5.f * Strength));
+        ShadowPrint->SetScalarParameterValue(TEXT("StreakStrength"), BaseStreak * (1.f + 4.f * Strength));
+    }
+}
+
+void ALBDirector::UpdateThreatFeedback(bool bDetected, float DT)
+{
+    // A single jolt on detection, then a lighter tremor until sight is lost.
+    // Brief occlusion at a doorway must not restart the jolt on every frame.
+    if (!bDetected)
+        SetThreatStrength(FMath::Max(0.f, ThreatStrength - DT * 2.5f));
+    else if (ThreatStrength == 0.f)
+        SetThreatStrength(1.f);
+    else
+        SetThreatStrength(FMath::Max(.25f, ThreatStrength - DT * 1.1f));
+}
+
+void ALBDirector::RefreshShadowPrint()
+{
+    if (!Player || !ShadowPrint) return;
+    UCameraComponent* Camera = Player->GetFirstPersonCameraComponent();
+    if (!Camera) return;
+    const bool bPlay = (Menu.IsEmpty() || Menu == TEXT("Puzzle"))
+        && Stage != ELBStage::Intro && Stage != ELBStage::Ending && Stage != ELBStage::Complete;
+    if (bPlay) Camera->AddOrUpdateBlendable(ShadowPrint.Get());
+    else Camera->RemoveBlendable(ShadowPrint.Get());
+}
+
 void ALBDirector::ApplyPreferences(bool bSave)
 {
     Preferences->Volume = FMath::Clamp(Preferences->Volume, 0.f, 1.f);
@@ -214,12 +290,15 @@ void ALBDirector::ApplyPreferences(bool bSave)
         Camera->SetFieldOfView(Preferences->FOV); Camera->PostProcessBlendWeight = 1;
         Camera->PostProcessSettings.bOverride_AutoExposureBias = true;
         Camera->PostProcessSettings.AutoExposureBias = FMath::Log2(Preferences->Brightness);
+        RefreshShadowPrint();
     }
-    if (AmbientAudio)AmbientAudio->SetVolumeMultiplier(Preferences->Volume * .18f);
+    for (const FLBAudioVoice& Voice : AudioVoices)
+        if (auto* Component = Voice.Component.Get()) Component->SetVolumeMultiplier(Preferences->Volume * Voice.Gain);
     if (bSave)UGameplayStatics::SaveGameToSlot(Preferences, TEXT("LastBroadcast_Preferences"), 0);
 }
 void ALBDirector::StartNewGame()
 {
+    LoadAudioPalette();
     ResetAudio();bCaptured = false;bSucceeded = false;bIntroVoicePlayed = false;bEndView = false;bIntroLightsCut = false;
     if (IsValid(EndCameraActor)) { EndCameraActor->Destroy();EndCameraActor = nullptr; }
     Solved.Reset();CompletedEvents.Reset();Checkpoint = nullptr;SelectedZone = NAME_None;UnlockProgress = 0;Cooldown = 0;Grace = 0;
@@ -233,26 +312,26 @@ void ALBDirector::StartNewGame()
     if (Enemy)Enemy->ResetEnemy(FTransform(FRotator(0, 0, 0), EnemyStart), ELBEnemyState::Inactive);
     for (ALBDoor* Door : Doors)Door->ResetDoor();
     RefreshWorld();SetMenu(TEXT(""));ApplyPreferences();
-    if (Settings->Hum && !bTestMode)
-    {
-        AmbientAudio = UGameplayStatics::SpawnSound2D(this, Settings->Hum, Preferences->Volume * .18f);
-        if (AmbientAudio)AudioVoices.Add(AmbientAudio);
-    }
-    Notify(TEXT("WASD 이동 · 마우스 시선 · E 상호작용 · Shift 달리기 · F 손전등"), 7);
+    if (AudioPalette && AudioPalette->OutdoorWind) SetAmbience(AudioPalette->OutdoorWind, .34f);
+    else SetAmbience(Settings->Hum, .18f);
+    if (AudioPalette) OpeningAudio = StartAudioTrack(AudioPalette->OpeningAtmosphere, .27f, .8f);
+    Notify(TEXT("WASD 이동   E 조사   Shift 달리기   F 손전등   Esc 일시 정지"), 5);
 }
 void ALBDirector::BeginEntrance()
 {
     if (Stage != ELBStage::Outside || bCaptured)return;
     SetStage(ELBStage::Intro);Player->GetCharacterMovement()->StopMovementImmediately();Player->bInteractHeld = false;
+    if (AudioPalette && AudioPalette->OutdoorWind) SetAmbience(nullptr, 0.f);
     for (ALBDoor* Door : Doors)if (Door->bExternal) { Door->SetOpen(false);Door->bLocked = true; }
-    PlaySound(Settings->DoorSound, Player->GetActorLocation());
 }
 void ALBDirector::FinishIntro()
 {
     if (Stage != ELBStage::Intro)return;
     CompletedEvents.AddUnique(TEXT("Intro"));Subtitle.Empty();SetStage(ELBStage::Explore);RefreshWorld();
+    FadeAudioTrack(OpeningAudio, .65f);
+    SetIndoorAmbience();
     SaveCheckpoint(TEXT("C0"), IntroSpawn, FRotator(0, -90, 0));Player->bInteractHeld = false;
-    Notify(TEXT("현관이 잠겼다. 전력을 복구할 방법을 찾자。"), 5);
+    Notify(TEXT("현관문이 잠겼다."), 2);
 }
 void ALBDirector::FinishReveal()
 {
@@ -260,12 +339,16 @@ void ALBDirector::FinishReveal()
     CompletedEvents.AddUnique(TEXT("PowerReveal"));SetStage(ELBStage::Objectives);
     if (Enemy)Enemy->ResetEnemy(Enemy->GetActorTransform(), ELBEnemyState::Patrol);
     SaveCheckpoint(TEXT("C1"), PowerRespawn, FRotator(0, 90, 0));
-    Notify(TEXT("교무실에서 방송 장치의 사용법을 확인하자。"), 5);
 }
 void ALBDirector::SkipCinematic()
 {
     if (StageTime < 1)return;
-    if (Stage == ELBStage::Intro) { for (auto Voice : AudioVoices)if (Voice.IsValid() && Voice != AmbientAudio)Voice->Stop();FinishIntro(); }
+    if (Stage == ELBStage::Intro)
+    {
+        for (const FLBAudioVoice& Voice : AudioVoices)
+            if (auto* Component = Voice.Component.Get(); Component && Component != AmbientAudio) Component->Stop();
+        FinishIntro();
+    }
     else if (Stage == ELBStage::Ending)FinishEnding();
 }
 ALBDevice* ALBDirector::FindDevice(FName Id, ELBDevice Kind) const
@@ -280,8 +363,23 @@ void ALBDirector::Use(AActor* Actor)
     ALBDevice* D = Cast<ALBDevice>(Actor);if (!D)return;
     if (D->Kind == ELBDevice::Note)
     {
-        if (D->StableId == TEXT("RADIO_GUIDE"))CompletedEvents.AddUnique(TEXT("RadioGuideRead"));
-        ModalTitle = D->DisplayName;ModalText = D->NoteText;SetMenu(TEXT("Note"));return;
+        ModalTitle = D->DisplayName;
+        ModalText = D->NoteText;
+        if (D->StableId == TEXT("POWER_CLUE"))
+        {
+            CompletedEvents.AddUnique(TEXT("PowerClueRead"));
+            ModalTitle = TEXT("시설 당직 일지");
+            ModalText = TEXT("현관 비상 개방 장치와 교내 방송은 같은 전원을 쓴다.\n\n구관 정전 시 배전실에서 차단기 두 개만 올릴 것.\n전선 여섯 줄 모두에 불이 들어와야 한다.\n양 끝 중 한쪽만 켜져 있으면 된다.");
+        }
+        else if (D->StableId == TEXT("RADIO_GUIDE"))
+        {
+            CompletedEvents.AddUnique(TEXT("RadioGuideRead"));
+            ModalTitle = TEXT("방송부 인수인계");
+            ModalText = FString::Printf(TEXT("방송실 조작대를 바라보고 숫자 키로 장소를 고른다.\n1   교실 1       2   교실 2       3   자료실\n\nEnter를 누르면 그곳에서 종이 울린다.\n다음 방송까지는 어느 곳이든 %d초가 걸린다.\n\n그건 소리를 따라간다. 이미 눈이 마주쳤다면 늦었다."), FMath::CeilToInt(Settings->RadioCooldown));
+        }
+        UpdateObjectiveNotice();
+        ToastRemaining = 0;
+        SetMenu(TEXT("Note"));return;
     }
     if (D->bRequiresPower && !bPower) { Notify(TEXT("전력 복구 필요"));return; }
     switch (D->Kind)
@@ -293,6 +391,7 @@ void ALBDirector::Use(AActor* Actor)
         if (D->Kind == ELBDevice::MiddlePuzzle && Stage != ELBStage::Objectives && Stage != ELBStage::Ready)return;
         for (FName Id : D->Prerequisites)if (!Solved.Contains(Id)) { Notify(TEXT("먼저 해결할 작업이 남아 있다。"));return; }
         ActivePuzzle = D->StableId;
+        ToastRemaining = 0;
         ModalTitle = D->DisplayName;
         ModalText.Empty();
         GPuzzleRuntime.Reset(ActivePuzzle);
@@ -322,15 +421,22 @@ void ALBDirector::OnPuzzleSolved(FName Id)
     {
         bPower = true;SetStage(ELBStage::PowerReveal);RefreshWorld();
         if (Enemy) { Enemy->SetActorHiddenInGame(!IsDebugEnemyEnabled());Enemy->State = ELBEnemyState::Inactive; }
-        PlayEnemySound(Settings->Warning, EnemyStart, .6f);Notify(TEXT("전력이 복구되었다. 복도에서 소리가 들린다。"), 4);
+        // The first appearance is heard everywhere at twice the previous reveal gain.
+        PlayEnemySound(MonsterRecallSound(), EnemyStart, 1.14f, false);Notify(TEXT("전기가 들어왔다."), 2);
     }
     else
     {
         SetStage(AllObjectivesComplete() ? ELBStage::Ready : ELBStage::Objectives);
         FVector Spawn = D->InvestigationPoint;Spawn.Z = 96;
         SaveCheckpoint(TEXT("C2"), Spawn, FRotator(0, (D->GetActorLocation() - Spawn).Rotation().Yaw, 0));
-        Notify(AllObjectivesComplete() ? TEXT("방송실에서 현관을 개방하자。") : TEXT("작업 완료. 남은 목표를 확인하자。"), 4);
+        Notify(Id == TEXT("MID_A") ? TEXT("자료를 챙겼다.") : TEXT("회로가 연결됐다."), 2);
     }
+}
+USoundBase* ALBDirector::MonsterRecallSound() const
+{
+    // S_RadioLure is the legacy asset name for monster-recall-sfx.wav.
+    if (AudioPalette && AudioPalette->RadioLure) return AudioPalette->RadioLure.Get();
+    return LoadObject<USoundBase>(nullptr, TEXT("/Game/LastBroadcast/Audio/Provided/S_RadioLure.S_RadioLure"));
 }
 bool ALBDirector::TryStartBroadcast(FName ZoneId, FString& Reason)
 {
@@ -338,15 +444,11 @@ bool ALBDirector::TryStartBroadcast(FName ZoneId, FString& Reason)
     if (!IsGameplay() || !Menu.IsEmpty() || (Stage != ELBStage::Objectives && Stage != ELBStage::Ready)) { Reason = TEXT("지금은 방송할 수 없다。");return false; }
     if (ZoneId.IsNone()) { Reason = TEXT("방송할 구역을 선택하세요");return false; }
     ALBDevice* Speaker = FindDevice(ZoneId, ELBDevice::Speaker);
-    if (!Speaker || !Settings->Chime) { Reason = TEXT("방송 장치 연결 오류");UE_LOG(LogTemp, Error, TEXT("LB_RADIO missing speaker/audio"));return false; }
+    USoundBase* Chime = Settings->Chime.Get();
+    if (!Speaker || !Chime) { Reason = TEXT("방송 장치 연결 오류");UE_LOG(LogTemp, Error, TEXT("LB_RADIO missing speaker/audio"));return false; }
     if (Cooldown > 0 || RadioRemaining > 0) { Reason = FString::Printf(TEXT("방송 재사용까지 %d초"), FMath::CeilToInt(Cooldown));return false; }
-    UAudioComponent* Voice = nullptr;
-    if (!bTestMode)
-    {
-        Voice = UGameplayStatics::SpawnSoundAtLocation(this, Settings->Chime, Speaker->GetActorLocation(), FRotator::ZeroRotator, Preferences->Volume);
-        if (!Voice) { Reason = TEXT("방송 재생 실패");return false; }
-    }
-    RadioAudio = Voice;if (Voice)AudioVoices.Add(Voice);
+    RadioAudio = PlaySound(Chime, Speaker->GetActorLocation(), .62f);
+    if (!bTestMode && !RadioAudio) { Reason = TEXT("방송 재생 실패");return false; }
     PlayingZone = ZoneId;Cooldown = Settings->RadioCooldown;RadioRemaining = 3;BroadcastSerial++;
     if (Enemy)Enemy->Hear(Speaker->InvestigationPoint, 2, GetWorld()->TimeSeconds);
     Notify(Speaker->DisplayName + TEXT(" 방송 중"), 2);
@@ -375,15 +477,18 @@ void ALBDirector::ConfirmExitOpened()
     if (Player)Player->bInteractHeld = false;
     if (RadioAudio)RadioAudio->Stop();RadioRemaining = 0;PlayingZone = NAME_None;
     RefreshWorld();SaveCheckpoint(TEXT("C3"), ExitRespawn, FRotator(0, 180, 0));
-    ALBDevice* Console = FindDevice(TEXT("EXIT_CONSOLE"), ELBDevice::ExitConsole);
     if (Enemy)Enemy->BeginFinalChase();
-    PlaySound(Settings->Alarm, Console ? Console->GetActorLocation() : ExitRespawn, .8f);AlarmPulse = 3;
-    Notify(TEXT("현관으로 탈출하자"), 5);
+    // A single console confirmation leaves the chase and its directional footsteps clear.
+    PlaySound(AudioPalette && AudioPalette->PuzzleClick ? AudioPalette->PuzzleClick.Get() : Settings->Alarm.Get(),
+        ExitRespawn, .85f, false);
+    Notify(TEXT("현관 잠금이 풀렸다."), 2);
 }
 void ALBDirector::ConfirmEscape()
 {
     if (Stage != ELBStage::Escape || !bExit || bCaptured || bSucceeded)return;
     bSucceeded = true;SetStage(ELBStage::Ending);ResetAudio();Subtitle.Empty();
+    SetThreatStrength(0.f);
+    if (AudioPalette) SetAmbience(AudioPalette->OutdoorWind, .24f);
     if (Enemy) { Enemy->State = ELBEnemyState::Stopped;Enemy->SetActorHiddenInGame(true); }
     if (Player)Player->GetCharacterMovement()->StopMovementImmediately();
     EndCameraActor = GetWorld()->SpawnActor<ACameraActor>(EndingCamera, EndingRotation);
@@ -393,16 +498,21 @@ void ALBDirector::ConfirmEscape()
 void ALBDirector::FinishEnding()
 {
     if (Stage != ELBStage::Ending)return;
+    ResetAudio();
     SetStage(ELBStage::Complete);SetMenu(TEXT("Complete"));
+    if (AudioPalette) StartAudioTrack(AudioPalette->GameClear, .53f, 0.f, true);
 }
 void ALBDirector::Capture()
 {
     if (bCaptured || bSucceeded || !IsEnemyActive() || Grace > 0)return;
     CancelExitUnlock();bCaptured = true;FailureTime = 0;
+    SetThreatStrength(0.f);
     if (Enemy)Enemy->State = ELBEnemyState::Stopped;
-    if (Player) { Player->bInteractHeld = false;Player->GetCharacterMovement()->StopMovementImmediately(); }
-    ResetAudio();PlaySound(Settings->Warning, Player ? Player->GetActorLocation() : GetActorLocation(), 1.f, false);
-    if (Menu == TEXT("Puzzle")) { Menu.Empty();UGameplayStatics::SetGamePaused(this, false); }
+    if (Menu == TEXT("Puzzle")) CloseModal();
+    Player->bInteractHeld = false;
+    Player->GetCharacterMovement()->StopMovementImmediately();
+    Player->FaceCaptor();
+    ResetAudio();PlaySound(EnemyAlert(), Player ? Player->GetActorLocation() : GetActorLocation(), .85f, false);
     UE_LOG(LogTemp, Display, TEXT("LB_CAPTURE checkpoint=%s"), Checkpoint ? *Checkpoint->CheckpointId.ToString() : TEXT("none"));
 }
 void ALBDirector::SaveCheckpoint(FName Id, FVector Spawn, FRotator Facing)
@@ -413,22 +523,43 @@ void ALBDirector::SaveCheckpoint(FName Id, FVector Spawn, FRotator Facing)
     Checkpoint->EnemyTransform = FTransform(FRotator(0, 0, 0), Id == TEXT("C3") ? FVector(1830, 400, 0) : EnemyStart);
     if (!UGameplayStatics::SaveGameToSlot(Checkpoint, SaveSlot, 0))Notify(TEXT("체크포인트 저장에 실패했다. 현재 세션에서는 재시작할 수 있다。"), 5);
 }
+void ALBDirector::RefreshTitleSave()
+{
+    // Read only on entering the title or selecting Continue, never in the render loop.
+    TitleSave = nullptr;
+    bSaveFilePresent = UGameplayStatics::DoesSaveGameExist(SaveSlot, 0);
+    if (!bSaveFilePresent) return;
+    ULBCheckpoint* Loaded = Cast<ULBCheckpoint>(UGameplayStatics::LoadGameFromSlot(SaveSlot, 0));
+    if (!Loaded || Loaded->DataVersion != 2 || Loaded->CheckpointId.IsNone()
+        || !Loaded->PlayerTransform.IsValid() || !Loaded->EnemyTransform.IsValid()) return;
+
+    // Only these stages have a stable spawn and a way forward after loading.
+    const bool bExplore = Loaded->Stage == ELBStage::Explore;
+    const bool bEscape = Loaded->Stage == ELBStage::Escape;
+    const bool bPowered = Loaded->Stage == ELBStage::Objectives || Loaded->Stage == ELBStage::Ready || bEscape;
+    if ((!bExplore && !bPowered) || Loaded->bPower != bPowered || Loaded->bExit != bEscape) return;
+    TitleSave = Loaded;
+}
 bool ALBDirector::ContinueGame()
 {
-    ULBCheckpoint* Loaded = Cast<ULBCheckpoint>(UGameplayStatics::LoadGameFromSlot(SaveSlot, 0));
-    if (!Loaded || Loaded->DataVersion != 2 || Loaded->CheckpointId.IsNone() || Loaded->Stage == ELBStage::Intro || Loaded->Stage == ELBStage::Unlocking || Loaded->Stage == ELBStage::Ending || Loaded->Stage == ELBStage::Complete)
+    RefreshTitleSave();
+    if (!TitleSave)
     {
-        Notify(TEXT("사용 가능한 체크포인트가 없다. 새 게임을 시작하자。"), 5);return false;
+        return false;
     }
-    Checkpoint = Loaded;RestoreCheckpoint();return true;
+    Checkpoint = TitleSave;
+    RestoreCheckpoint();
+    return true;
 }
 void ALBDirector::RestoreCheckpoint()
 {
     if (!Checkpoint)return;
+    LoadAudioPalette();
     ResetAudio();UnlockProgress = 0;Cooldown = 0;SelectedZone = NAME_None;ActivePuzzle = NAME_None;
     bCaptured = false;bSucceeded = false;FailureTime = -1;Grace = 1;Toast.Empty();Subtitle.Empty();
     bPower = Checkpoint->bPower;bExit = Checkpoint->bExit;Solved = Checkpoint->Solved;CompletedEvents = Checkpoint->CompletedEvents;
     SetStage(Checkpoint->Stage);
+    ObjectiveNoticeRemaining = 0.f;
     if (Player)
     {
         Player->SetActorTransform(Checkpoint->PlayerTransform);Player->ResetTransient();
@@ -439,45 +570,71 @@ void ALBDirector::RestoreCheckpoint()
     RefreshWorld();SetMenu(TEXT(""));ApplyPreferences();
     if (Stage == ELBStage::Escape)
     {
-        EscapeElapsed = 0;RecordedSteps.Reset();AlarmPulse = 3;
+        EscapeElapsed = 0;RecordedSteps.Reset();
         if (Enemy)Enemy->BeginFinalChase();
-        PlaySound(Settings->Alarm, ExitRespawn, .8f);
     }
-    if (Settings->Hum && !bTestMode) { AmbientAudio = UGameplayStatics::SpawnSound2D(this, Settings->Hum, Preferences->Volume * .18f);if (AmbientAudio)AudioVoices.Add(AmbientAudio); }
+    SetIndoorAmbience();
 }
 void ALBDirector::RefreshWorld()
 {
-    for (TActorIterator<ALight> It(GetWorld());It;++It)if (It->ActorHasTag(TEXT("LB_Power")))It->GetLightComponent()->SetVisibility(bPower || Stage == ELBStage::Outside || (Stage == ELBStage::Intro && StageTime < 1));
+    const bool bLightsOn = bPower || Stage == ELBStage::Outside || (Stage == ELBStage::Intro && StageTime < 1);
+    for (TActorIterator<ALight> It(GetWorld()); It; ++It)
+    {
+        if (!It->ActorHasTag(TEXT("LB_Power"))) continue;
+        ULightComponent* Light = It->GetLightComponent();
+        if (!Light) continue;
+        // Checkpoints and new games can refresh the same lights repeatedly.
+        const float Original = OriginalPowerIntensity.FindOrAdd(Light, Light->Intensity);
+        Light->SetIntensity(bPower ? Original * .25f : Original);
+        Light->SetVisibility(bLightsOn);
+    }
     for (ALBDevice* D : Devices)if (D->Kind == ELBDevice::PowerPuzzle || D->Kind == ELBDevice::MiddlePuzzle)D->SetSolvedVisual(Solved.Contains(D->StableId));
     for (ALBDoor* D : Doors)if (D->bExternal)
     {
-        D->bLocked = false;D->SetOpen(Stage == ELBStage::Outside || bExit, true);D->bLocked = Stage != ELBStage::Outside && !bExit;
+        D->bLocked = false;D->SetOpenSilently(Stage == ELBStage::Outside || bExit);D->bLocked = Stage != ELBStage::Outside && !bExit;
     }
 }
 void ALBDirector::HandlePlayerStep()
 {
     if (!Player)return;
-    PlaySound(Settings->Footstep, Player->GetActorLocation(), Player->bSprinting ? .65f : .3f, false);
+    USoundBase* Step = AudioPalette && AudioPalette->PlayerStep ? AudioPalette->PlayerStep.Get() : Settings->Footstep.Get();
+    PlaySound(Step, Player->GetActorLocation(), Player->bSprinting ? .9f : .65f, false);
     if (Stage == ELBStage::Escape)RecordedSteps.Add(EscapeElapsed);
     if (Player->bSprinting && Enemy && FVector::Dist2D(Player->GetActorLocation(), Enemy->GetActorLocation()) <= Settings->SprintHearingRange)
         Enemy->Hear(Player->GetActorLocation() - FVector(0, 0, 96), 1, GetWorld()->TimeSeconds);
 }
 void ALBDirector::PauseMenu()
 {
-    if (Stage == ELBStage::Intro || Stage == ELBStage::Ending) { SkipCinematic();return; }
+    if (Menu.IsEmpty() && (Stage == ELBStage::Intro || Stage == ELBStage::Ending)) { SkipCinematic();return; }
     if (Menu == TEXT("Note") || Menu == TEXT("Puzzle")) { CloseModal();return; }
-    if (Menu == TEXT("Settings")) { SetMenu(ReturnMenu);return; }
+    if (Menu == TEXT("Settings") || Menu == TEXT("ConfirmTitle") || Menu == TEXT("ConfirmQuit") || Menu == TEXT("ConfirmNew"))
+    {
+        SetMenu(ReturnMenu);
+        return;
+    }
     if (Menu == TEXT("Pause")) { SetMenu(TEXT(""));return; }
     if (Menu.IsEmpty() && !bCaptured && !bSucceeded)SetMenu(TEXT("Pause"));
 }
-void ALBDirector::CloseModal() { ActivePuzzle = NAME_None;ModalText.Empty();SetMenu(TEXT("")); }
+void ALBDirector::CloseModal() { ActivePuzzle = NAME_None;ModalText.Empty();ToastRemaining = 0;SetMenu(TEXT("")); }
 void ALBDirector::MenuAction(FName Action)
 {
-    if (Action == TEXT("New")) { StartNewGame();return; }
+    if (Action == TEXT("New"))
+    {
+        if (Menu == TEXT("Title") && UGameplayStatics::DoesSaveGameExist(SaveSlot, 0))
+        {
+            ReturnMenu = Menu;
+            SetMenu(TEXT("ConfirmNew"));
+        }
+        else if (Menu == TEXT("Title") || Menu == TEXT("Complete")) StartNewGame();
+        return;
+    }
+    if (Action == TEXT("StartOver") && Menu == TEXT("ConfirmNew")) { StartNewGame();return; }
     if (Action == TEXT("Continue")) { ContinueGame();return; }
     if (Action == TEXT("Resume")) { SetMenu(TEXT(""));return; }
     if (Action == TEXT("Retry")) { RestoreCheckpoint();return; }
     if (Action == TEXT("Title")) { ResetAudio();SetMenu(TEXT("Title"));return; }
+    if (Action == TEXT("AskQuit") && Menu == TEXT("Title")) { ReturnMenu = Menu;SetMenu(TEXT("ConfirmQuit"));return; }
+    if (Action == TEXT("AskTitle") && Menu == TEXT("Pause")) { ReturnMenu = Menu;SetMenu(TEXT("ConfirmTitle"));return; }
     if (Action == TEXT("Settings")) { ReturnMenu = Menu;SetMenu(TEXT("Settings"));return; }
     if (Action == TEXT("Back")) { SetMenu(ReturnMenu);return; }
     if (Action == TEXT("Close")) { CloseModal();return; }
@@ -485,24 +642,27 @@ void ALBDirector::MenuAction(FName Action)
     if (Menu == TEXT("Puzzle"))
     {
         const FString ActStr = Action.ToString();
+        const auto PlayClick = [this]()
+        {
+            ToastRemaining = 0;
+            if (AudioPalette) PlaySound(AudioPalette->PuzzleClick, GetActorLocation(), .72f, false);
+        };
         // [P01] 배전실 - 정점 커버 스위치 토글 및 판정
         if (ActivePuzzle == TEXT("P01") && ActStr.StartsWith(TEXT("P01_Node")))
         {
             int32 Idx = FCString::Atoi(*ActStr.Right(1));
             if (Idx >= 0 && Idx < 5)
             {
+                PlayClick();
                 GPuzzleRuntime.P01_Nodes[Idx] = !GPuzzleRuntime.P01_Nodes[Idx];
-                const int32 EdgeU[6] = { 0, 1, 2, 3, 1, 0 };
-                const int32 EdgeV[6] = { 1, 2, 3, 4, 4, 3 };
                 int32 Covered = 0, ActiveCnt = 0;
                 for (int32 e = 0; e < 6; ++e)
-                    if (GPuzzleRuntime.P01_Nodes[EdgeU[e]] || GPuzzleRuntime.P01_Nodes[EdgeV[e]]) Covered++;
+                    if (GPuzzleRuntime.Powered(e)) Covered++;
                 for (int32 n = 0; n < 5; ++n)
                     if (GPuzzleRuntime.P01_Nodes[n]) ActiveCnt++;
 
                 if (Covered == 6 && ActiveCnt <= 2)
                 {
-                    Notify(TEXT("최소 정점 커버 달성! 배전실 전력이 복구되었습니다."), 3.f);
                     OnPuzzleSolved(TEXT("P01"));
                 }
             }
@@ -514,17 +674,11 @@ void ALBDirector::MenuAction(FName Action)
             int32 Idx = FCString::Atoi(*ActStr.Right(1));
             if (Idx >= 0 && Idx < 5)
             {
+                PlayClick();
                 GPuzzleRuntime.MIDA_Selected[Idx] = !GPuzzleRuntime.MIDA_Selected[Idx];
-                const int32 Weights[5] = { 6, 5, 4, 3, 2 };
-                const int32 Values[5] = { 35, 28, 25, 18, 10 };
-                int32 SumW = 0, SumV = 0;
-                for (int32 i = 0; i < 5; ++i)
+                const FIntPoint Bag = GPuzzleRuntime.BagTotals();
+                if (Bag.X <= FLBPuzzleRuntime::Capacity && Bag.Y >= GPuzzleRuntime.MIDA_MaxValue)
                 {
-                    if (GPuzzleRuntime.MIDA_Selected[i]) { SumW += Weights[i]; SumV += Values[i]; }
-                }
-                if (SumW <= 10 && SumV >= GPuzzleRuntime.MIDA_MaxValue)
-                {
-                    Notify(TEXT("최적 보안 자료 조합 확보 완료! (DP 최대 가치 달성)"), 3.f);
                     OnPuzzleSolved(TEXT("MID_A"));
                 }
             }
@@ -535,6 +689,7 @@ void ALBDirector::MenuAction(FName Action)
         {
             if (ActStr == TEXT("MIDB_Backtrack"))
             {
+                PlayClick();
                 if (GPuzzleRuntime.MIDB_PathStack.Num() > 1)
                 {
                     FIntPoint Popped = GPuzzleRuntime.MIDB_PathStack.Pop();
@@ -544,6 +699,7 @@ void ALBDirector::MenuAction(FName Action)
             }
             if (ActStr == TEXT("MIDB_Reset"))
             {
+                PlayClick();
                 GPuzzleRuntime.Reset(TEXT("MID_B"));
                 return;
             }
@@ -553,14 +709,15 @@ void ALBDirector::MenuAction(FName Action)
                 int32 C = FCString::Atoi(*ActStr.Mid(12, 1));
                 if (R >= 0 && R < 4 && C >= 0 && C < 4 && GPuzzleRuntime.MIDB_PathStack.Num() > 0)
                 {
+                    PlayClick();
                     FIntPoint Head = GPuzzleRuntime.MIDB_PathStack.Last();
                     int32 Dist = FMath::Abs(R - Head.X) + FMath::Abs(C - Head.Y);
-                    if (Dist != 1) { Notify(TEXT("현재 위치와 상하좌우로 인접한 칸만 선택할 수 있습니다."), 2.f); return; }
+                    if (Dist != 1) { Notify(TEXT("옆 칸만 연결할 수 있습니다."), 2.f); return; }
 
                     int32 CellType = GPuzzleRuntime.MIDB_Grid[R][C];
                     if (CellType == 1 || CellType == 2)
                     {
-                        Notify(TEXT("차단/합선 구역입니다! [되돌아가기]로 다른 경로를 탐색하세요."), 2.f);
+                        Notify(TEXT("끊어진 칸입니다. 우회하세요."), 2.f);
                         return;
                     }
                     if (GPuzzleRuntime.MIDB_Visited[R][C])
@@ -578,7 +735,6 @@ void ALBDirector::MenuAction(FName Action)
 
                     if (CellType == 3)
                     {
-                        Notify(TEXT("백트래킹 안전 경로 연결 성공! 단말기 잠금이 해제되었습니다."), 3.f);
                         OnPuzzleSolved(TEXT("MID_B"));
                     }
                 }
@@ -601,17 +757,59 @@ FString ALBDirector::Objective() const
     {
     case ELBStage::Outside:return TEXT("학교 구관 안으로 들어가자");
     case ELBStage::Intro:return TEXT("닫힌 현관");
-    case ELBStage::Explore:return TEXT("교실 1에서 단서를 찾고 배전실의 전력을 복구하자");
+    case ELBStage::Explore:return CompletedEvents.Contains(TEXT("PowerClueRead"))
+        ? TEXT("배전실에서 전력을 복구하자") : TEXT("교실 1에서 정전의 단서를 찾자");
     case ELBStage::PowerReveal:return TEXT("복도에서 무언가 움직인다");
     case ELBStage::Objectives:
         if (!CompletedEvents.Contains(TEXT("RadioGuideRead")))return TEXT("교무실에서 방송 장치의 사용법을 확인하자");
-        { FString Targets;for (FName Id : Settings->RequiredPuzzleIds)if (!Solved.Contains(Id)) { ALBDevice* D = FindDevice(Id, ELBDevice::MiddlePuzzle);if (!Targets.IsEmpty())Targets += TEXT(" / ");Targets += D ? D->DisplayName : Id.ToString(); }return TEXT("방송으로 길을 확보하고 남은 작업을 마치자 — ") + Targets; }
+        {
+            TArray<FString> Targets;
+            for (FName Id : Settings->RequiredPuzzleIds)
+            {
+                if (Solved.Contains(Id)) continue;
+                if (Id == TEXT("MID_A")) Targets.Add(TEXT("자료실에서 자료 챙기기"));
+                else if (Id == TEXT("MID_B")) Targets.Add(TEXT("교실 1에서 회로 연결하기"));
+                else if (ALBDevice* Device = FindDevice(Id, ELBDevice::MiddlePuzzle)) Targets.Add(Device->DisplayName);
+            }
+            return FString::Join(Targets, TEXT("\n"));
+        }
     case ELBStage::Ready:return TEXT("방송실에서 현관을 개방하자");
     case ELBStage::Unlocking:return TEXT("E를 계속 누르고 콘솔을 바라보자");
     case ELBStage::Escape:return TEXT("현관으로 탈출하자");
     default:return TEXT("");
     }
 }
+namespace
+{
+constexpr float ObjectiveFadeIn = .3f;
+constexpr float ObjectiveFadeOut = .6f;
+constexpr float ObjectiveNoticeTime = ObjectiveFadeIn + 1.7f + ObjectiveFadeOut;
+}
+
+void ALBDirector::UpdateObjectiveNotice()
+{
+    // Only compare actual objectives, not cinematic captions or the hold-E prompt.
+    // A note or one solved puzzle can change the objective without changing stages.
+    if (Stage == ELBStage::Intro || Stage == ELBStage::PowerReveal || Stage == ELBStage::Unlocking)
+    {
+        ObjectiveNoticeRemaining = 0.f;
+        return;
+    }
+    const FString Current = Objective();
+    if (Stage == ELBStage::Outside || Current.IsEmpty())
+        ObjectiveNoticeRemaining = 0.f;
+    else if (Current != LastObjective)
+        ObjectiveNoticeRemaining = ObjectiveNoticeTime;
+    LastObjective = Current;
+}
+
+float ALBDirector::ObjectiveNoticeOpacity() const
+{
+    if (ObjectiveNoticeRemaining <= 0.f || !Menu.IsEmpty() || bCaptured || bSucceeded) return 0.f;
+    return FMath::SmoothStep(0.f, ObjectiveFadeIn, ObjectiveNoticeTime - ObjectiveNoticeRemaining)
+        * FMath::SmoothStep(0.f, ObjectiveFadeOut, ObjectiveNoticeRemaining);
+}
+
 void ALBDirector::Tick(float DT)
 {
     Super::Tick(DT);
@@ -623,11 +821,13 @@ void ALBDirector::Tick(float DT)
         if (FailureTime >= 1)SetMenu(TEXT("Failure"));
         return;
     }
+    if (Menu.IsEmpty()) ObjectiveNoticeRemaining = FMath::Max(0.f, ObjectiveNoticeRemaining - DT);
     StageTime += DT;Grace = FMath::Max(0.f, Grace - DT);ToastRemaining = FMath::Max(0.f, ToastRemaining - DT);
     Cooldown = FMath::Max(0.f, Cooldown - DT);RadioRemaining = FMath::Max(0.f, RadioRemaining - DT);
     if (RadioRemaining <= 0)PlayingZone = NAME_None;
-    AudioVoices.RemoveAll([](const TWeakObjectPtr<UAudioComponent>& P) {return !P.IsValid();});
+    AudioVoices.RemoveAll([](const FLBAudioVoice& Voice) {return !Voice.Component.IsValid();});
     if (!Player)return;
+    UpdateChaseAudio(DT);
     if (Stage == ELBStage::Outside || Stage == ELBStage::Escape)
     {
         const ELBDevice Kind = Stage == ELBStage::Outside ? ELBDevice::EntranceTrigger : ELBDevice::EscapeTrigger;
@@ -642,7 +842,12 @@ void ALBDirector::Tick(float DT)
     }
     if (Stage == ELBStage::Intro)
     {
-        if (StageTime >= 1 && !bIntroLightsCut) { bIntroLightsCut = true;RefreshWorld();PlaySound(Settings->Warning, IntroSpawn, .25f, false); }
+        if (StageTime >= 1 && !bIntroLightsCut)
+        {
+            bIntroLightsCut = true;
+            RefreshWorld();
+            if (AudioPalette) PlaySound(AudioPalette->FlashlightSwitch, IntroSpawn, 1.3f, false);
+        }
         if (StageTime >= 3 && !bIntroVoicePlayed) { bIntroVoicePlayed = true;PlaySound(Settings->IntroVoice, IntroSpawn, .9f, false); }
         Subtitle = StageTime >= 3 && StageTime < Settings->IntroTime - 1 ? TEXT("[교내 방송] 아직 퇴실하지 않은 학생은 방송실로 오세요。") : TEXT("");
         if (StageTime >= Settings->IntroTime)FinishIntro();
@@ -656,8 +861,7 @@ void ALBDirector::Tick(float DT)
     }
     else if (Stage == ELBStage::Escape)
     {
-        EscapeElapsed += DT;AlarmPulse -= DT;
-        if (AlarmPulse <= 0) { PlaySound(Settings->Alarm, ExitRespawn, .6f);AlarmPulse = 3; }
+        EscapeElapsed += DT;
     }
     else if (Stage == ELBStage::Ending)
     {
@@ -715,8 +919,8 @@ void ALBDirector::Tick(float DT)
             const float Last = RecordedSteps.IsEmpty() ? 0 : RecordedSteps.Last();
             while (PlaybackIndex < RecordedSteps.Num() && RecordedSteps[PlaybackIndex] < Last - 3.7f)++PlaybackIndex;
             float At = PlaybackIndex < RecordedSteps.Num() ? RecordedSteps[PlaybackIndex] - FMath::Max(0.f, Last - 3.7f) : 100.f;
-            if (StageTime - 1 >= At) { PlaySound(Settings->Footstep, EndingCamera, .8f);++PlaybackIndex; }
-            if (RecordedSteps.IsEmpty()) { EndStepTime -= DT;if (EndStepTime <= 0) { PlaySound(Settings->Footstep, EndingCamera, .8f);EndStepTime = .5f; } }
+            if (StageTime - 1 >= At) { PlaySound(NextEnemyFootstep(), EndingCamera, 1.2f);++PlaybackIndex; }
+            if (RecordedSteps.IsEmpty()) { EndStepTime -= DT;if (EndStepTime <= 0) { PlaySound(NextEnemyFootstep(), EndingCamera, 1.2f);EndStepTime = .5f; } }
         }
         if (StageTime >= Settings->EndingTime)FinishEnding();
     }

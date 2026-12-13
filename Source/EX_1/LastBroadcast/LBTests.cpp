@@ -92,10 +92,36 @@ void ALBDirector::RunFunctionalTests()
     Enemy->ResetEnemy(FTransform(FRotator(0,90,0),FVector(-1820,1220,0)),ELBEnemyState::Patrol);
     Enemy->Tick(.1f);
     Check(TEXT("24.final_chase_updates_unseen_player_position"),!Enemy->HasSight()&&Enemy->State==ELBEnemyState::FinalChase&&Enemy->Target.Equals(Player->GetActorLocation(),.1f));
-    for(int I=0;I<90;++I)Enemy->Tick(.1f);
-    Check(TEXT("24b.lost_sight_never_returns_final_chase_to_search_or_patrol"),!bCaptured&&Enemy->State==ELBEnemyState::FinalChase&&Enemy->Target.Equals(Player->GetActorLocation(),.1f));
+    // Keep the player out of sight for the entire nine seconds, even at the
+    // faster escape speed. Check the target and state on every simulated tick.
+    bool bTrackedUnseen = true;
+    for(int I=0;I<90;++I)
+    {
+        if (FVector::Dist2D(Enemy->GetActorLocation(), Player->GetActorLocation()) < Settings->SightRange + 150.f)
+            Player->SetActorLocation(Player->GetActorLocation().X > 0 ? FVector(-1820,1220,96) : FVector(1420,-1210,96));
+        Enemy->Tick(.1f);
+        bTrackedUnseen &= !bCaptured && !Enemy->bSeesPlayer && Enemy->State==ELBEnemyState::FinalChase
+            && Enemy->Target.Equals(Player->GetActorLocation(),.1f) && GetThreatStrength()>0.f;
+    }
+    Check(TEXT("24b.lost_sight_never_returns_final_chase_to_search_or_patrol"),bTrackedUnseen);
+    RestoreCheckpoint();Grace=0;
     Enemy->SetActorLocation(FVector(590,-1000,0));Player->SetActorLocation(FVector(640,-1000,96));Enemy->Tick(.01f);
     Check(TEXT("25.final_chase_cannot_capture_through_partition_wall"),!bCaptured&&Enemy->State==ELBEnemyState::FinalChase);
+    const FVector RunStart(385,-420,0);
+    Player->SetActorLocation(FVector(810,-420,96));
+    Enemy->ResetEnemy(FTransform(FRotator::ZeroRotator,RunStart),ELBEnemyState::Patrol);
+    Enemy->Tick(.05f);
+    Check(TEXT("25b.double_escape_speed"),FMath::IsNearlyEqual(FVector::Dist2D(RunStart,Enemy->GetActorLocation()),2.0*Settings->ChaseSpeed*.05, .01));
+    ResetMid();
+    Player->SetActorLocation(FVector(810,-420,96));
+    Enemy->ResetEnemy(FTransform(FRotator::ZeroRotator,RunStart),ELBEnemyState::Chase);
+    Enemy->Tick(.05f);
+    Check(TEXT("25c.normal_speed_and_detection"),FMath::IsNearlyEqual(FVector::Dist2D(RunStart,Enemy->GetActorLocation()),Settings->ChaseSpeed*.05,.01)&&GetThreatStrength()==1.f);
+    Player->Controller->SetControlRotation(FRotator::ZeroRotator);
+    Enemy->SetActorLocation(FVector(757,-420,0));Enemy->Tick(.01f);
+    FMinimalViewInfo CaughtView;
+    Player->CalcCamera(.01f,CaughtView);
+    Check(TEXT("25d.rear_capture_turns_camera"),bCaptured&&CaughtView.Rotation.Vector().X<-.8&&GetThreatStrength()==0.f);
     ResetMid();OnPuzzleSolved(TEXT("MID_A"));Capture();Tick(1.1f);RestoreCheckpoint();
     Check(TEXT("13.partial_objectives_survive_capture"),Stage==ELBStage::Objectives&&bPower&&Solved.Contains(TEXT("MID_A"))&&!Solved.Contains(TEXT("MID_B"))&&Cooldown==0&&!bCaptured);
     Grace=0;OnPuzzleSolved(TEXT("MID_B"));OpenExit();Capture();Tick(1.1f);RestoreCheckpoint();
@@ -206,6 +232,86 @@ void ALBDirector::RunFunctionalTests()
     Grace=0;Capture();SetDebugEnemyEnabled(false);SetDebugEnemyEnabled(true);
     Check(TEXT("38.reenable_cannot_cancel_captured_result"),bCaptured&&!IsEnemyActive()&&Enemy->IsHidden());
     bDebug=false;
+
+    // Exercise the same title transitions as keyboard and mouse input, using only the automation slot.
+    ResetMid();
+    MenuAction(TEXT("Title"));
+    MenuAction(TEXT("New"));
+    Check(TEXT("39.new_game_protects_an_existing_save"),Menu==TEXT("ConfirmNew")&&UGameplayStatics::IsGamePaused(this));
+    PauseMenu();
+    Check(TEXT("39b.cancel_new_game_returns_to_title"),Menu==TEXT("Title")&&UGameplayStatics::IsGamePaused(this));
+    Check(TEXT("39c.continue_restores_power_checkpoint"),ContinueGame()&&Checkpoint&&Checkpoint->CheckpointId==TEXT("C1")
+        &&Stage==ELBStage::Objectives&&bPower&&!bExit&&Menu.IsEmpty()&&!UGameplayStatics::IsGamePaused(this));
+    CompleteMid();
+    MenuAction(TEXT("Title"));
+    Check(TEXT("40.continue_ready_checkpoint"),ContinueGame()&&Stage==ELBStage::Ready&&AllObjectivesComplete());
+    OpenExit();
+    PauseMenu();
+    MenuAction(TEXT("AskTitle"));
+    MenuAction(TEXT("Title"));
+    Check(TEXT("41.continue_escape_with_pursuit"),ContinueGame()&&Stage==ELBStage::Escape&&bExit
+        &&Enemy->State==ELBEnemyState::FinalChase&&Grace>0&&Menu.IsEmpty());
+    MenuAction(TEXT("Title"));
+    ULBCheckpoint* InvalidSave=NewObject<ULBCheckpoint>(this);
+    InvalidSave->CheckpointId=TEXT("C3");
+    InvalidSave->Stage=ELBStage::Escape;
+    const bool bWroteInvalid=UGameplayStatics::SaveGameToSlot(InvalidSave,SaveSlot,0);
+    Check(TEXT("42.refuse_escape_checkpoint_with_locked_exit"),bWroteInvalid&&!ContinueGame()
+        &&Menu==TEXT("Title")&&UGameplayStatics::IsGamePaused(this));
+    UGameplayStatics::DeleteGameInSlot(SaveSlot,0);
+    MenuAction(TEXT("Title"));
+    MenuAction(TEXT("New"));
+    Check(TEXT("43.fresh_game_does_not_prompt"),Menu.IsEmpty()&&Stage==ELBStage::Outside&&!UGameplayStatics::IsGamePaused(this));
+
+    // Walk the actual escape route, including the first off-grid turn by each
+    // doorway. A path array alone does not show whether the guard can move.
+    auto CanFinishChase = [&](FVector From, FVector To, float Step)
+    {
+        ResetMid();
+        CompleteMid();
+        OpenExit();
+        if (!bExit || Stage != ELBStage::Escape) return false;
+        Player->SetActorLocation(To + FVector(0,0,96));
+        Enemy->ResetEnemy(FTransform(FRotator::ZeroRotator, From), ELBEnemyState::Patrol);
+        float Still = 0.f;
+        for (float T = 0; T < 30.f && !bCaptured; T += Step)
+        {
+            const FVector Old = Enemy->GetActorLocation();
+            Enemy->Tick(Step);
+            const FVector Now = Enemy->GetActorLocation();
+            if (!Now.Equals(Old, .01f) && !Enemy->ClearPath(Old, Now)) return false;
+            Still = Now.Equals(Old, .01f) ? Still + Step : 0.f;
+            if (Still > 1.25f) return false;
+        }
+        return bCaptured && FVector::Dist2D(Enemy->GetActorLocation(), To) < 57;
+    };
+    Check(TEXT("44.chase_turns_into_office"), CanFinishChase(FVector(-300,-420,0), FVector(900,0,0), .05f));
+    Check(TEXT("45.chase_crosses_archive_south_door"), CanFinishChase(FVector(2110,1010,0), FVector(-1450,900,0), .05f));
+    Check(TEXT("46.chase_reaches_player_beside_wall"), CanFinishChase(FVector(-300,-420,0), FVector(-1955,-420,0), 1.f / 60.f));
+    Check(TEXT("47.chase_through_entrance_at_long_frame"), CanFinishChase(FVector(-300,-420,0), FVector(1700,1750,0), .1f));
+
+    ResetMid();
+    Player->SetActorLocation(FVector(1700,2180,96));
+    Enemy->ResetEnemy(FTransform(FRotator::ZeroRotator, EnemyStart), ELBEnemyState::Patrol);
+    TArray<FVector> Pending = Enemy->PatrolPoints;
+    for (int32 Frame = 0; Frame < 3200 && !Pending.IsEmpty(); ++Frame)
+    {
+        Enemy->Tick(.05f);
+        Pending.RemoveAll([&](const FVector& Point) { return FVector::DistSquared2D(Point, Enemy->GetActorLocation()) < 45 * 45; });
+    }
+    Check(TEXT("48.patrol_visits_entire_circuit"), !Enemy->PatrolPoints.IsEmpty() && Pending.IsEmpty() && !bCaptured);
+    Check(TEXT("49.locked_exit_rejects_direct_route"), !Enemy->FindRoute(Player->GetActorLocation()));
+    if (SightDoor)
+    {
+        SightDoor->SetOpen(false, true);
+        Check(TEXT("50.closed_door_still_blocks_capture"), !Enemy->ClearPath(FVector(300,-574,0), FVector(300,-626,0), true));
+    }
+    // Standing flush against the inside of the locked entrance must not grant
+    // immunity. A pursuer can still reach the player from the same hallway.
+    Player->SetActorLocation(FVector(1700,1959,96));
+    Enemy->ResetEnemy(FTransform(FRotator(0,90,0), FVector(1700,1660,0)), ELBEnemyState::Patrol);
+    for (int32 Frame = 0; Frame < 100 && !bCaptured; ++Frame) Enemy->Tick(.05f);
+    Check(TEXT("51.chase_reaches_inside_of_locked_exit"), bCaptured && !bExit && Enemy->GetActorLocation().Y < 2000);
     UGameplayStatics::DeleteGameInSlot(SaveSlot,0);
     Report.RemoveFromEnd(TEXT(",\n"));Report+=FString::Printf(TEXT("\n  ],\n  \"passed\":%d,\n  \"failed\":%d\n}\n"),Passed,Failed);
     FString Dir=FPaths::ProjectSavedDir()/TEXT("LastBroadcast");IFileManager::Get().MakeDirectory(*Dir,true);
